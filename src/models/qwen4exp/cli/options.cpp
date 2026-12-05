@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "options.hpp"
+#include "../meta.hpp"
 #include "../../../program/cli/help.hpp"
 
 #include "basalt/core/model_file.hpp"
@@ -21,7 +22,15 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
+    // the profile ranks the main stack's experts, so a GGUF's next-n block does not change which profile it is
+    // (a key the pack does not write has the value geometry_from_meta gives it: no next-n block, the built interval)
+    const auto count = [&](const char* name, int64_t absent) -> int64_t {
+        const basalt::core::Json* v = kv->get(arch->s + name);
+        return v != nullptr && v->type == T::Int && !v->neg ? (int64_t) v->u64() : absent;
+    };
+    const int64_t layers = main_stack_layers((int64_t) nl->u64(), count(".nextn_predict_layers", 0),
+                                             count(".full_attention_interval", core::ModelGeometry{}.qsa_interval));
+    return arch->s + "-" + std::to_string(layers) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {

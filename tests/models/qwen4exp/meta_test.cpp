@@ -97,6 +97,12 @@ int main() {
     check(r.empty() && shape_of(g) == kA3bShape, "Qwen4-35B-A3B's widths are the a3b shape");
     check(g.n_expert == 256 && g.n_expert_used == 8 && g.hc_lr == 256 && g.idx_key_dim == 128, "its experts, top-k, hc rank and indexer");
     check(g.ple_layer == 1 && g.ple_dim == 128, "its PLE: layer 1, 128-wide rows");
+    Meta gguf = a3b();   // llama.cpp counts the next-n block in block_count (no interval written: the built 4)
+    gguf.u("qwen4exp.block_count", 41).u("qwen4exp.nextn_predict_layers", 1);
+    check(geometry_from_meta(gguf, g).empty() && g.n_layers == 40, "a GGUF's next-n block is left out of the main stack");
+    // the expert profile's key reads the same rule: 41 blocks with one next-n block are the 40-layer model's profile
+    check(main_stack_layers(41, 1, 4) == 40 && main_stack_layers(40, 1, 4) == 40 && main_stack_layers(40, 0, 4) == 40,
+          "the main stack leaves out a counted next-n block only");
     Meta lr = a3b();
     lr.u("qwen4exp.hyper_connection.low_rank", 320);
     check(!geometry_from_meta(lr, g).empty(), "the a3b widths with another hc rank are refused (no such shape)");

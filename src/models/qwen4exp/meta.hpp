@@ -12,6 +12,15 @@
 
 namespace basalt::models::qwen4exp {
 
+/// The main stack's layer count from a block_count. llama.cpp's Qwen4 GGUFs count the next-n (MTP) blocks in
+/// block_count; the main stack is the layers before them, as glm5next and hy4flash read it. A block_count that already
+/// leaves the drafter out is whole groups of the attention interval and is kept.
+inline int64_t main_stack_layers(int64_t blocks, int64_t nextn, int64_t attention_interval) {
+    const bool counts_drafter = nextn > 0 && attention_interval > 0 && blocks % attention_interval != 0 &&
+                                (blocks - nextn) % attention_interval == 0;
+    return counts_drafter ? blocks - nextn : blocks;
+}
+
 /// The index of the shape (Flash-Next's, Qwen4-MoE's, ...) a geometry's widths make, or -1 when they are none of them.
 inline int shape_of(const core::ModelGeometry& g) {
     for (int i = 0; i < kShapeCount; ++i) {
@@ -74,13 +83,8 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
-    // llama.cpp's Qwen4 GGUFs count the next-n (MTP) blocks in block_count; the main stack is the layers before them,
-    // as glm5next and hy4flash read it. A block_count that already leaves the drafter out is whole groups of the
-    // attention interval and is kept.
-    if (const MetaValue* v = g.get("qwen4exp.nextn_predict_layers");
-        v && v->u > 0 && out.qsa_interval > 0 && out.n_layers % out.qsa_interval != 0 &&
-        (out.n_layers - (int64_t) v->u) % out.qsa_interval == 0)
-        out.n_layers -= (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.nextn_predict_layers"))
+        out.n_layers = main_stack_layers(out.n_layers, (int64_t) v->u, out.qsa_interval);
     // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
     if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
     if (out.n_expert == 0) {
