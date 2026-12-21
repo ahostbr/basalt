@@ -33,9 +33,11 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_failures;
 }
 
-std::vector<int32_t> ids(const char* csv) {
+std::vector<int32_t> ids(const char* csv) {   // the ids, or @FILE holding them
     std::vector<int32_t> v;
-    std::stringstream in(csv);
+    std::stringstream in;
+    if (csv[0] == '@') in << std::ifstream(csv + 1).rdbuf();
+    else in << csv;
     std::string item;
     while (std::getline(in, item, ','))
         if (!item.empty()) v.push_back((int32_t) std::atoi(item.c_str()));
@@ -60,6 +62,7 @@ int main(int argc, char** argv) {
     model::LoadRequest req;
     req.paths = {argv[1]};
     req.max_context = 1024;
+    if (const char* ctx = std::getenv("BASALT_NEMOTRONH_CONTEXT")) req.max_context = std::atoll(ctx);
     req.sessions = 1;
     if (const char* dir = std::getenv("BASALT_NEMOTRONH_DUMP")) req.diag_dump = dir;   // the stream before each layer
     model::Started started;
@@ -102,7 +105,10 @@ int main(int argc, char** argv) {
 
     int32_t next = -1;
     std::vector<float> first, again;
+    const auto p0 = std::chrono::steady_clock::now();
     window(prompt.data(), n, 0, &next, &first, nullptr);
+    const double ps = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
+    std::printf("     the prompt's %d rows in %.3f s: %.0f tok/s\n", n, ps, n / ps);
     check(next == want[0], "the prompt's last row picks " + std::to_string(want[0]) + " (got " + std::to_string(next) + ")");
     const std::vector<int32_t> run = greedy(next, n, (int) want.size() - 1);
     int agree = 0;

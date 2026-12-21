@@ -9,6 +9,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -23,6 +24,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <map>
+#include <set>
+#include <stdexcept>
 
 namespace basalt::models::nemotronh {
 namespace bk = basalt::kernels;
@@ -153,6 +157,8 @@ private:
     bool settle(int64_t pos, std::string& err);
     void stage(const int32_t* tokens, int rows, int64_t pos0);
     void forward(const int32_t* tokens, int rows, int64_t pos0, int head);
+    void body(int rows, int64_t pos0, int head, int64_t keys);
+    int64_t keys_of(int64_t last) const;
     bool run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
 
@@ -171,6 +177,8 @@ private:
     int win_rows_ = 0;
     bool win_inplace_ = false;
     bool stale_ = false;
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: the keys' bound, head rows, rows
+    std::set<uint64_t> direct_, nocapture_;            // shapes that ran direct once; shapes whose graph found no memory
     int head_rows_ = 0;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
@@ -274,8 +282,52 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0) {
     cudaEventRecord(stage_ev_[s], stream_);
 }
 
-// The layers and the head over `rows` rows at pos0: the head's logits of the last `head` rows.
+// The bound on the keys a window's attention reads, in steps that keep the graphs few.
+int64_t Session::keys_of(int64_t last) const {
+    int64_t k = 1024;
+    while (k < last + 1) k <<= 1;
+    return std::min<int64_t>(k, m_.context());
+}
+
+// A window of `rows` rows at pos0, its logits of the last `head` rows: its graph by shape, launched after its staging. A
+// shape's first window runs direct, as does every window of a diagnostic start.
 void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
+    stage(tokens, rows, pos0);
+    const int64_t keys = keys_of(pos0 + rows - 1);
+    const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const bk::PdlScope pdl(true, true);
+    std::string err;
+    const auto it = graphs_.find(key);
+    if (it != graphs_.end()) {
+        if (!it->second.launch(stream_, err)) throw std::runtime_error(err);
+    } else if (!m_.diag_dump().empty() || direct_.insert(key).second || nocapture_.count(key) != 0) {
+        body(rows, pos0, head, keys);
+    } else {
+        core::CapturedGraph gr;
+        bool ok = gr.begin(stream_, err);
+        if (ok) {
+            body(rows, pos0, head, keys);
+            ok = gr.end(stream_, err) && gr.launch(stream_, err);
+        }
+        if (ok) {
+            graphs_.emplace(key, std::move(gr));
+        } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran
+            (void) cudaGetLastError();
+            graphs_.clear();
+            nocapture_.insert(key);
+            body(rows, pos0, head, keys);
+        } else {
+            throw std::runtime_error(err);
+        }
+    }
+    win_pos_ = pos0;
+    win_rows_ = rows;
+    win_inplace_ = rows == 1;
+}
+
+// The layers and the head over the staged rows. Nothing here depends on pos0 but the diagnostic dump's file names: the
+// positions are device data, so a graph of it serves every window of its shape.
+void Session::body(int rows, int64_t pos0, int head, int64_t keys) {
     const int E = g_.n_embd, k = g_.n_used;
     const MambaShape& ms = g_.mamba;
     const int64_t xbc = ms.xbc(), ctx = m_.context();
@@ -283,8 +335,6 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
     const int qd = g_.n_head * g_.head_dim;
     void* const st = stream_;
     const bool inplace = rows == 1;   // a row alone is kept or the conversation starts again: its scan writes the kept states
-    stage(tokens, rows, pos0);
-    bk::PdlScope pdl(true, true);
     embed_rows(m_.embedding(), b_.tok, rows, E, b_.x, st);
     // a mixer's update waits for the next layer's norm, which adds it in the same launch
     const float *upd = nullptr, *e = nullptr, *ew = nullptr;
@@ -311,7 +361,8 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
             seg.pos0 = pos0, seg.T = rows, seg.hi = pos0 + rows;
             seg.window = ctx, seg.cap = ctx;
             seg.causal = true;
-            bk::gqa_window_attn_segs(b_.q, g_.n_head, g_.n_kv, g_.head_dim, &seg, 1, b_.attn_scr, ctx, b_.ao, st);
+            seg.pos_dev = b_.pos;
+            bk::gqa_window_attn_segs(b_.q, g_.n_head, g_.n_kv, g_.head_dim, &seg, 1, b_.attn_scr, keys, b_.ao, st);
             bk::native_quantize_q8_1(b_.ao, b_.aq, qd, rows, st);
             bk::native_mxfp8_mmvq(w.out.w, b_.aq, b_.upd, qd, E, rows, st);
         } else {
@@ -334,9 +385,6 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
     if (head > 0)
         bk::native_mxfp8_mmvq(m_.head().w, (const uint8_t*) b_.hq + (size_t) (rows - head) * bk::native_q8_1_bytes(E, 1), b_.logits,
                               E, g_.n_vocab, head, st);
-    win_pos_ = pos0;
-    win_rows_ = rows;
-    win_inplace_ = inplace;
 }
 
 bool Session::run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {

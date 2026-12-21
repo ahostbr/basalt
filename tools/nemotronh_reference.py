@@ -231,8 +231,8 @@ class Model:
             out[t] += wt[t, j, None] * (act(relu2(xq[t] @ up.T)) @ dn.T)
         return out
 
-    def forward(self, tokens, dump=None) -> torch.Tensor:
-        """The logits [T][vocab] of new `tokens` after the rows already seen."""
+    def forward(self, tokens, dump=None, last=False) -> torch.Tensor:
+        """The logits [T][vocab] of new `tokens` after the rows already seen (`last`: of the last row alone)."""
         w = self.w
         x = w.get("token_embd")[torch.as_tensor(tokens, dtype=torch.int64)].clone()
         for i, kind in enumerate(self.pattern):
@@ -241,17 +241,22 @@ class Model:
             if dump is not None:
                 dump.append(x.clone())
         vocab = w.kv["nemotronh.vocab_size"]
+        if last:
+            x = x[-1:]
         return act(rms(x, w.get("output_norm"), self.eps)) @ w.get("output")[:vocab].T
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pack", required=True)
-    ap.add_argument("--tokens", required=True, help="comma-separated token ids")
+    ap.add_argument("--tokens", required=True, help="comma-separated token ids, or @FILE holding them")
     ap.add_argument("--generate", type=int, default=0, help="greedy tokens to generate after the prompt")
     ap.add_argument("--logits-out", help="write every prompt row's logits [T][vocab] as .npy")
     ap.add_argument("--dump", metavar="DIR", help="write the stream after each layer for the prompt rows as layer_NN.npy")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--dump-at", metavar="P,..", help="with --chunk and --dump: the stream of the 16 rows at each position, into DIR/at_P")
+    ap.add_argument("--logits-at", metavar="N,..", help="with --chunk and --dump: the last row's logits after each prefix of N tokens, into DIR/logits_N.npy")
+    ap.add_argument("--chunk", type=int, default=0, help="read the prompt this many rows at a time (a long prompt's memory); the logits are then the last row's")
     ap.add_argument("--engine-act", action="store_true",
                     help="round activations as the engine does: q8_1 blocks into every product, fp16 keys and values")
     a = ap.parse_args()
@@ -260,12 +265,31 @@ def main():
     torch.set_num_threads(a.threads)
     torch.set_grad_enabled(False)
     m = Model(PackWeights(a.pack))
-    tokens = [int(t) for t in a.tokens.split(",")]
-    dump = [] if a.dump else None
-    logits = m.forward(tokens, dump)
+    text = pathlib.Path(a.tokens[1:]).read_text() if a.tokens.startswith("@") else a.tokens
+    tokens = [int(t) for t in text.split(",") if t.strip()]
+    dump = [] if a.dump and not a.dump_at and not a.logits_at else None
+    if a.chunk:
+        at = sorted(int(p) for p in a.dump_at.split(",")) if a.dump_at else []
+        ends = sorted(int(p) for p in a.logits_at.split(",")) if a.logits_at else []
+        cuts = sorted(set(list(range(0, len(tokens), a.chunk)) + at + [min(p + 16, len(tokens)) for p in at] + ends + [len(tokens)]))
+        for i, j in zip(cuts, cuts[1:]):
+            rows = [] if i in at else None
+            logits = m.forward(tokens[i:j], rows, last=True)
+            if rows is not None:   # the stream after each layer for the 16 rows at i
+                d = pathlib.Path(a.dump) / f"at_{i}"
+                d.mkdir(parents=True, exist_ok=True)
+                for n, x in enumerate(rows):
+                    np.save(d / f"layer_{n:02d}.npy", x.numpy())
+            if j in ends:   # the logits after a prefix of j tokens
+                d = pathlib.Path(a.dump)
+                d.mkdir(parents=True, exist_ok=True)
+                np.save(d / f"logits_{j}.npy", logits.numpy())
+            print(f"rows {j}", file=sys.stderr, flush=True)
+    else:
+        logits = m.forward(tokens, dump)
     if a.logits_out:
         np.save(a.logits_out, logits.numpy())
-    if a.dump:
+    if a.dump and dump:
         d = pathlib.Path(a.dump)
         d.mkdir(parents=True, exist_ok=True)
         for i, x in enumerate(dump):
