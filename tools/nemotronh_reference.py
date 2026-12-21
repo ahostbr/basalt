@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import sys
 
@@ -56,6 +57,25 @@ def rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 
 def relu2(x: torch.Tensor) -> torch.Tensor:
     return torch.relu(x).square()
+
+
+ENGINE_ACT = False   # --engine-act: activations rounded as the engine's kernels read them
+
+
+def act(x: torch.Tensor) -> torch.Tensor:
+    """x as a product reads it: itself, or with --engine-act its q8_1 blocks (32 values, int8 codes, an fp16 scale)."""
+    if not ENGINE_ACT:
+        return x
+    b = x.reshape(-1, 32)
+    amax = b.abs().amax(-1, keepdim=True)
+    d = amax / 127.0
+    v = b / torch.where(d > 0, d, torch.ones_like(d))
+    q = (torch.sign(v) * torch.floor(v.abs() + 0.5)).clamp(-127, 127)
+    return (q * d.half().float()).reshape(x.shape)
+
+
+def f16(x: torch.Tensor) -> torch.Tensor:
+    return x.half().float() if ENGINE_ACT else x
 
 
 class PackWeights:
@@ -135,7 +155,7 @@ class Model:
     def mamba(self, i: int, x: torch.Tensor) -> torch.Tensor:
         b, w = f"blk.{i}.", self.w
         T, H, P, N, G = x.shape[0], self.m_heads, self.m_hd, self.m_state, self.m_groups
-        p = x @ w.get(b + "ssm_in")[:2 * self.m_inner + 2 * G * N + H].T
+        p = act(x) @ w.get(b + "ssm_in")[:2 * self.m_inner + 2 * G * N + H].T
         z, xbc, dt = p.split([self.m_inner, self.m_xbc, H], dim=-1)
         K = self.m_conv
         hist = self.conv.get(i, torch.zeros(K - 1, self.m_xbc))
@@ -158,24 +178,45 @@ class Model:
         self.ssm[i] = state
         y = (y.reshape(T, self.m_inner) * F.silu(z)).view(T, G, self.m_inner // G)
         y = (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps)).reshape(T, self.m_inner) * w.get(b + "ssm_norm")
-        return y @ w.get(b + "ssm_out").T
+        return act(y) @ w.get(b + "ssm_out").T
 
     def attention(self, i: int, x: torch.Tensor) -> torch.Tensor:
         b, w = f"blk.{i}.", self.w
         T, nh, nk, hd = x.shape[0], self.n_head, self.n_kv, self.hd
-        p = x @ w.get(b + "attn_qkv")[:(nh + 2 * nk) * hd].T
+        p = act(x) @ w.get(b + "attn_qkv")[:(nh + 2 * nk) * hd].T
         q, k, v = p.split([nh * hd, nk * hd, nk * hd], dim=-1)
-        k, v = k.view(T, nk, hd), v.view(T, nk, hd)
+        k, v = f16(k).view(T, nk, hd), f16(v).view(T, nk, hd)
         if i in self.kv_rows:
             k, v = torch.cat([self.kv_rows[i][0], k]), torch.cat([self.kv_rows[i][1], v])
         self.kv_rows[i] = (k, v)
         S = k.shape[0]
         q = q.view(T, nk, nh // nk, hd)
-        att = torch.einsum("tkgd,skd->tkgs", q, k) * hd ** -0.5
-        mask = torch.arange(S)[None, :] > (S - T + torch.arange(T))[:, None]
-        att = att.masked_fill(mask[:, None, None, :], float("-inf")).softmax(-1)
-        o = torch.einsum("tkgs,skd->tkgd", att, v).reshape(T, nh * hd)
-        return o @ w.get(b + "attn_out").T
+        mask = (torch.arange(S)[None, :] > (S - T + torch.arange(T))[:, None])[:, None, None, :]
+        if ENGINE_ACT:
+            o = self.attention_engine(q, k, v, mask).reshape(T, nh * hd)
+        else:
+            att = torch.einsum("tkgd,skd->tkgs", q, k) * hd ** -0.5
+            att = att.masked_fill(mask, float("-inf")).softmax(-1)
+            o = torch.einsum("tkgs,skd->tkgd", att, v).reshape(T, nh * hd)
+        return act(o) @ w.get(b + "attn_out").T
+
+    def attention_engine(self, q, k, v, mask, chunk: int = 32) -> torch.Tensor:
+        """The attention as the engine's kernel sums it: the scaled query in fp16, scores to base 2, an online softmax over
+        chunks of 32 cells whose probabilities enter the value sum in fp16 and the normalizer in fp32."""
+        s = torch.einsum("tkgd,skd->tkgs", (q * (math.log2(math.e) * self.hd ** -0.5)).half().float(), k)
+        s = s.masked_fill(mask, float("-inf"))
+        m = torch.full(s.shape[:-1], float("-inf"))
+        l = torch.zeros(s.shape[:-1])
+        o = torch.zeros(*s.shape[:-1], self.hd)
+        for c0 in range(0, s.shape[-1], chunk):
+            sc = s[..., c0:c0 + chunk]
+            mn = torch.maximum(m, sc.amax(-1))
+            p = torch.exp2(sc - mn[..., None])
+            al = torch.exp2(m - mn)
+            l = l * al + p.sum(-1)
+            o = o * al[..., None] + torch.einsum("tkgs,skd->tkgd", p.half().float(), v[c0:c0 + chunk])
+            m = mn
+        return o / l[..., None]
 
     def moe(self, i: int, x: torch.Tensor) -> torch.Tensor:
         b, w = f"blk.{i}.", self.w
@@ -184,7 +225,8 @@ class Model:
         wt = s.gather(1, idx)
         wt = wt / (wt.sum(-1, keepdim=True) + 1e-20) * self.scale
         self.routes.append(idx.clone())
-        out = relu2(x @ w.get(b + "shexp_up").T) @ w.get(b + "shexp_down").T
+        xq = act(x)
+        out = act(relu2(xq @ w.get(b + "shexp_up").T)) @ w.get(b + "shexp_down").T
         li = self.moe_index[i]
         for t in range(x.shape[0]):
             for j in range(self.top_k):
@@ -192,7 +234,7 @@ class Model:
                 if (li, e) not in self.experts:
                     self.experts[(li, e)] = w.expert(li, e, self.h, self.ff)
                 up, dn = self.experts[(li, e)]
-                out[t] += wt[t, j] * (dn @ relu2(up @ x[t]))
+                out[t] += wt[t, j] * (dn @ act(relu2(up @ xq[t])))
         return out
 
     def forward(self, tokens, dump=None) -> torch.Tensor:
@@ -205,7 +247,7 @@ class Model:
             if dump is not None:
                 dump.append(x.clone())
         vocab = w.kv["nemotronh.vocab_size"]
-        return rms(x, w.get("output_norm"), self.eps) @ w.get("output")[:vocab].T
+        return act(rms(x, w.get("output_norm"), self.eps)) @ w.get("output")[:vocab].T
 
 
 def main():
@@ -216,7 +258,11 @@ def main():
     ap.add_argument("--logits-out", help="write every prompt row's logits [T][vocab] as .npy")
     ap.add_argument("--dump", metavar="DIR", help="write the stream after each layer for the prompt rows as layer_NN.npy")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--engine-act", action="store_true",
+                    help="round activations as the engine does: q8_1 blocks into every product, fp16 keys and values")
     a = ap.parse_args()
+    global ENGINE_ACT
+    ENGINE_ACT = a.engine_act
     torch.set_num_threads(a.threads)
     torch.set_grad_enabled(False)
     m = Model(PackWeights(a.pack))

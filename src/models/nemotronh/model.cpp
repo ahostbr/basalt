@@ -124,6 +124,7 @@ model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan
     if (req.gpus.cards.size() > 1) return fail("the model runs on one card");
     if (req.sessions > 1) return fail("the model runs one slot");
     cudaGetDevice(&device_);
+    diag_dump_ = req.diag_dump;
     const Geometry& g = pack_.geo;
     desc_.arch = "nemotronh";
     desc_.n_layers = (int64_t) g.blocks.size();

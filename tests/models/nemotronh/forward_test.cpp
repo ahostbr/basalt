@@ -1,0 +1,163 @@
+// tests/models/nemotronh/forward_test.cpp - the model end to end on a pack against tools/nemotronh_reference.py: the
+// greedy tokens of a prompt, the last prompt row's logits, the same bits when the window runs again, the prompt read as
+// a prompt, and a window whose first rows alone are kept.
+//
+//   nemotronh_forward_test PACK TOKENS EXPECTED [LOGITS.npy]
+// TOKENS: the prompt's ids, comma-separated. EXPECTED: the reference's greedy ids after it (at least 5). LOGITS.npy: the
+// reference's --logits-out (fp32 [rows][vocab]; its last row is compared). On a pack of random weights the reference
+// runs with --engine-act: a float activation there picks other tokens than its q8_1 codes. Needs a GPU; exits 77
+// without one or without the arguments.
+#include "models/nemotronh/adapter.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++g_failures;
+}
+
+std::vector<int32_t> ids(const char* csv) {
+    std::vector<int32_t> v;
+    std::stringstream in(csv);
+    std::string item;
+    while (std::getline(in, item, ','))
+        if (!item.empty()) v.push_back((int32_t) std::atoi(item.c_str()));
+    return v;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int devices = 0;
+    if (argc < 4 || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::printf("skip: PACK TOKENS EXPECTED [LOGITS.npy] not given, or no GPU\n");
+        return 77;
+    }
+    const std::vector<int32_t> prompt = ids(argv[2]), want = ids(argv[3]);
+    const int n = (int) prompt.size();
+    if (n < 2 || want.size() < 5) {
+        std::fprintf(stderr, "a prompt of 2 tokens and 5 expected tokens at least\n");
+        return 1;
+    }
+    const std::unique_ptr<model::ModelAdapter> a = models::nemotronh::make_adapter();
+    model::LoadRequest req;
+    req.paths = {argv[1]};
+    req.max_context = 1024;
+    req.sessions = 1;
+    if (const char* dir = std::getenv("BASALT_NEMOTRONH_DUMP")) req.diag_dump = dir;   // the stream before each layer
+    model::Started started;
+    if (const model::Result e = a->start(req, started); !e.ok()) {
+        std::fprintf(stderr, "start: %s\n", e.message.c_str());
+        return 1;
+    }
+    model::ModelSession& s = *started.sessions.front();
+    if (const model::Result e = s.prepare(); !e.ok()) {
+        std::fprintf(stderr, "session: %s\n", e.message.c_str());
+        return 1;
+    }
+    const int64_t nv = started.model->desc().n_vocab;
+    const auto window = [&](const int32_t* tokens, int count, int64_t pos, int32_t* next, std::vector<float>* logits,
+                            int32_t* rows) {
+        model::DecodeRequest r;
+        r.tokens = tokens, r.n_tokens = count, r.pos = pos, r.next_token = next, r.row_tokens = rows;
+        if (logits) logits->resize((size_t) nv), r.logits = logits->data();
+        if (const model::Result e = s.decode_window(r); !e.ok()) {
+            std::fprintf(stderr, "decode: %s\n", e.message.c_str());
+            std::exit(1);
+        }
+    };
+    const auto greedy = [&](int32_t first, int64_t pos, int count) {   // the picks after `first` at pos, one row a window
+        std::vector<int32_t> out;
+        int32_t tok = first;
+        for (int i = 0; i < count; ++i) {
+            int32_t next = -1;
+            window(&tok, 1, pos + i, &next, nullptr, nullptr);
+            out.push_back(next);
+            tok = next;
+        }
+        return out;
+    };
+    const auto same = [&](const std::vector<int32_t>& got, size_t from) {
+        for (size_t i = 0; i < got.size(); ++i)
+            if (from + i >= want.size() || got[i] != want[from + i]) return false;
+        return true;
+    };
+
+    int32_t next = -1;
+    std::vector<float> first, again;
+    window(prompt.data(), n, 0, &next, &first, nullptr);
+    check(next == want[0], "the prompt's last row picks " + std::to_string(want[0]) + " (got " + std::to_string(next) + ")");
+    const std::vector<int32_t> run = greedy(next, n, (int) want.size() - 1);
+    int agree = 0;
+    while (agree < (int) run.size() && run[(size_t) agree] == want[(size_t) agree + 1]) ++agree;
+    check(agree == (int) run.size(),
+          "greedy: " + std::to_string(agree) + " of " + std::to_string(run.size()) + " tokens after it as the reference");
+
+    if (argc > 4) {
+        std::ifstream f(argv[4], std::ios::binary | std::ios::ate);
+        const std::streamoff size = f ? (std::streamoff) f.tellg() : 0;
+        std::vector<float> ref((size_t) nv);
+        if (size < (std::streamoff) (nv * 4)) {
+            check(false, std::string("reading ") + argv[4]);
+        } else {
+            f.seekg(size - (std::streamoff) (nv * 4));
+            f.read((char*) ref.data(), (std::streamsize) (nv * 4));
+            double worst = 0.0, scale = 0.0;
+            for (int64_t i = 0; i < nv; ++i) {
+                worst = std::max(worst, (double) std::fabs(first[(size_t) i] - ref[(size_t) i]));
+                scale = std::max(scale, (double) std::fabs(ref[(size_t) i]));
+            }
+            const int64_t top = std::max_element(ref.begin(), ref.end()) - ref.begin();
+            std::printf("     logits: max abs diff %.4g against a largest of %.4g\n", worst, scale);
+            check(worst <= 0.02 * scale + 1e-3 && top == next, "the last prompt row's logits as the reference");
+        }
+    }
+
+    int32_t n3 = -1;
+    window(prompt.data(), n, 0, &n3, &again, nullptr);
+    check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
+          "the window again from position 0: the same logits bits");
+
+    // the prompt read as a prompt, its last token a window
+    {
+        model::PrefillRequest p;
+        p.tokens = prompt.data(), p.n_tokens = n - 1, p.pos = 0, p.total_tokens = n - 1;
+        const model::Result e = s.prefill_chunk(p);
+        check(e.ok(), "the prompt's first rows as a prompt" + (e.ok() ? std::string() : ": " + e.message));
+        int32_t n4 = -1;
+        std::vector<float> after;
+        window(&prompt[(size_t) n - 1], 1, n - 1, &n4, &after, nullptr);
+        check(n4 == next && std::memcmp(first.data(), after.data(), first.size() * sizeof(float)) == 0,
+              "its last row after them: the same logits bits");
+        check(same(greedy(n4, n, 3), 1), "and the same three tokens after it");
+    }
+
+    // a window of four rows whose first two are kept: the rows after it start from the state those two left
+    {
+        int32_t n5 = -1;
+        window(prompt.data(), n, 0, &n5, nullptr, nullptr);
+        const int32_t rows[4] = {want[0], want[1], want[0], want[0]};
+        int32_t picks[4] = {-1, -1, -1, -1};
+        window(rows, 4, n, nullptr, nullptr, picks);
+        check(picks[0] == want[1] && picks[1] == want[2], "a four-row window's first two rows pick as the reference");
+        check(same(greedy(want[2], n + 2, 2), 3), "two of its rows kept: the next two tokens as the reference");
+    }
+    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+    return g_failures ? 1 : 0;
+}

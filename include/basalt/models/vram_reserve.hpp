@@ -75,9 +75,12 @@ inline constexpr VramReserveDefault kMistral5Reserve = {
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
+inline constexpr VramReserveDefault kNemotronhReserve = {
+    "nemotronh", 0, 0, "nothing: the model's plan counts what it allocates", ""};
+
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
     &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
-    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve, &kQwen35Reserve};
+    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve, &kQwen35Reserve, &kNemotronhReserve};
 
 }  // namespace basalt::models

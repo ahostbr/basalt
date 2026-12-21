@@ -1,0 +1,490 @@
+// src/models/nemotronh/session.cpp - a Nemotron-H session: decode windows of up to kRows rows through the layers (a Mamba2
+// mixer, an attention or a mixture of experts each), the prompt as the same windows, and the recurrent state a window may
+// take back.
+//
+// A window reads the kept Mamba2 states and convolution histories and leaves its own end state beside them, with every
+// row's convolution inputs and scan operands. The next call's position says how many of the window's rows were kept:
+// all of them takes the window's end state, fewer runs the recorded rows again over the kept state.
+#include "models/nemotronh/model.hpp"
+
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/device_take.hpp"
+#include "basalt/core/head_draws.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
+#include "basalt/kernels/sampler.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <exception>
+
+namespace basalt::models::nemotronh {
+namespace bk = basalt::kernels;
+namespace {
+
+constexpr int kStage = 4;          // staging slots: a window's tokens wait in one until its copy ran
+constexpr int kTypeNvfp4 = 40;
+constexpr float kNoCap = 0x1p64f;  // the gateless expert's cap, far above any activation: c tanh(u / c) is u
+
+int64_t pad16(int64_t n) { return (n + 15) / 16 * 16; }
+
+// A diagnostic start (LoadRequest::diag_dump): n floats of device memory to DIR/x_<pos0>_<i>.f32, the stream before
+// layer i of the window at pos0 (i = the layer count: after the last).
+void dump_rows(const std::string& dir, const float* d, size_t n, int i, int64_t pos0, cudaStream_t st) {
+    if (dir.empty()) return;
+    std::vector<float> h(n);
+    cudaStreamSynchronize(st);
+    cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost);
+    char name[64];
+    std::snprintf(name, sizeof name, "/x_%lld_%02d.f32", (long long) pos0, i);
+    if (FILE* f = std::fopen((dir + name).c_str(), "wb")) {
+        std::fwrite(h.data(), 4, n, f);
+        std::fclose(f);
+    }
+}
+
+bk::NativeExpertLayout expert_layout(const Geometry& g) {
+    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeNvfp4, kTypeNvfp4, g.n_embd, g.n_ff_exp);
+    bk::native_expert_gateless(L, kNoCap);
+    return L;
+}
+
+// The session's device buffers.
+struct Bufs {
+    int32_t *tok = nullptr, *pos = nullptr, *pick = nullptr;
+    float *x = nullptr, *hn = nullptr, *prod = nullptr, *upd = nullptr, *logits = nullptr, *lp = nullptr;
+    void* hq = nullptr;
+    // Mamba2: the kept states and the window's, the convolution histories, a window's recorded rows
+    float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_conv = nullptr, *rec_in = nullptr, *rec_dtd = nullptr;
+    float *y = nullptr, *gn = nullptr;
+    void* gq = nullptr;
+    // attention
+    float *q = nullptr, *ao = nullptr, *attn_scr = nullptr;
+    void* aq = nullptr;
+    std::vector<uint16_t*> kc, vc;
+    // experts
+    float *rlog = nullptr, *rw = nullptr, *ex_rows = nullptr;
+    int32_t *ids = nullptr, *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+    unsigned long long* ex_ptr = nullptr;
+    void *shq = nullptr, *ex_scr = nullptr;
+};
+
+// Every buffer through `take` (bytes -> device memory), in one order for the count and for the session.
+template <class Take>
+void lay(const Geometry& g, int64_t ctx, Bufs& b, Take&& take) {
+    auto F = [&](int64_t floats) { return (float*) take((size_t) floats * 4); };
+    auto I = [&](int64_t ints) { return (int32_t*) take((size_t) ints * 4); };
+    const int64_t E = g.n_embd, R = kRows, V = g.n_vocab;
+    const MambaShape& ms = g.mamba;
+    const int n_mamba = g.count(Kind::Mamba), n_attn = g.count(Kind::Attn), n_moe = g.count(Kind::Moe);
+    const int64_t qd = (int64_t) g.n_head * g.head_dim, kd = (int64_t) g.n_kv * g.head_dim;
+    int64_t ld = 16;
+    if (n_mamba) ld = std::max(ld, pad16(ms.proj()));
+    if (n_attn) ld = std::max(ld, pad16(qd + 2 * kd));
+    if (n_moe) ld = std::max<int64_t>(ld, g.n_ff_shared);
+    b.tok = I(R), b.pos = I(R), b.pick = I(48);
+    b.x = F(R * E), b.hn = F(R * E), b.prod = F(R * ld), b.upd = F(R * E);
+    b.hq = take(bk::native_q8_1_bytes((int) E, (int) R));
+    b.logits = F(R * V);
+    b.lp = F((int64_t) bk::row_logprobs_scratch_floats((int) R, (int) V) + R * bk::kLogprobStride);
+    if (n_mamba) {
+        const int64_t sf = (int64_t) ms.heads * ms.head_dim * ms.state;
+        b.gs = F(n_mamba * sf), b.gs_win = F(n_mamba * sf);
+        b.gconv = F((int64_t) n_mamba * (ms.conv - 1) * ms.xbc());
+        b.rec_conv = F(n_mamba * R * ms.xbc()), b.rec_in = F(n_mamba * R * ms.xbc());
+        b.rec_dtd = F(n_mamba * R * 2 * ms.heads);
+        b.y = F(R * ms.inner()), b.gn = F(R * ms.inner());
+        b.gq = take(bk::native_q8_1_bytes(ms.inner(), (int) R));
+    }
+    if (n_attn) {
+        b.q = F(R * qd), b.ao = F(R * qd);
+        b.aq = take(bk::native_q8_1_bytes((int) qd, (int) R));
+        b.attn_scr = F((int64_t) bk::gqa_decode_scratch_floats(ctx, (int) R, g.n_head, g.head_dim));
+        b.kc.assign((size_t) n_attn, nullptr), b.vc.assign((size_t) n_attn, nullptr);
+        for (int i = 0; i < n_attn; ++i) {
+            b.kc[(size_t) i] = (uint16_t*) take((size_t) (ctx * kd) * 2);
+            b.vc[(size_t) i] = (uint16_t*) take((size_t) (ctx * kd) * 2);
+        }
+    }
+    if (n_moe) {
+        const int64_t pairs = R * g.n_used;
+        b.rlog = F(R * g.n_expert), b.rw = F(pairs), b.ids = I(pairs);
+        b.shq = take(bk::native_q8_1_bytes(g.n_ff_shared, (int) R));
+        b.ex_ptr = (unsigned long long*) take((size_t) pairs * 8);
+        b.ex_start = I(pairs + 2), b.ex_ng = I(1), b.ex_dst = I(pairs), b.ex_tok = I(pairs);
+        b.ex_scr = take(bk::native_expert_scratch_bytes(expert_layout(g), pairs));
+        b.ex_rows = F(pairs * E);
+    }
+}
+
+class Session final : public model::ModelSession {
+public:
+    explicit Session(NemotronhModel& m) : m_(m), g_(m.geo()) {}
+    ~Session() override {
+        if (stream_) cudaStreamSynchronize(stream_);
+        for (void* p : bufs_) cudaFree(p);
+        if (io_h_) cudaFreeHost(io_h_);
+        for (cudaEvent_t e : stage_ev_)
+            if (e) cudaEventDestroy(e);
+        if (stream_) cudaStreamDestroy(stream_);
+    }
+
+    bool init(std::string& err);
+
+    model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result set_logit_bias(const float* bias) override;
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
+    model::Result copy_logits(int row, float* out) override;
+    int max_window() const override { return 1; }
+    std::string info_words() const override { return "kv=fp16"; }
+
+private:
+    model::Result stale() const {
+        return {model::Status::Error, "nemotronh: the last window failed; the conversation starts again from position 0"};
+    }
+    bool settle(int64_t pos, std::string& err);
+    void stage(const int32_t* tokens, int rows, int64_t pos0);
+    void forward(const int32_t* tokens, int rows, int64_t pos0, int head);
+    bool run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+
+    NemotronhModel& m_;
+    const Geometry& g_;
+    Bufs b_;
+    bk::NativeExpertLayout L_;
+    std::vector<void*> bufs_;
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t stage_ev_[kStage] = {};
+    int32_t* io_h_ = nullptr;     // pinned: kStage slots of [tokens kRows | positions kRows], then the picks
+    int32_t* pick_h_ = nullptr;
+    int stage_next_ = 0;
+    // the last window: where it began, its rows (0: settled), whether its scan wrote the kept states themselves
+    int64_t win_pos_ = 0;
+    int win_rows_ = 0;
+    bool win_inplace_ = false;
+    bool stale_ = false;
+    int head_rows_ = 0;
+    core::HeadDraws draws_;
+    int32_t* d_hist_ = nullptr;
+    size_t d_hist_len_ = 0;
+    int history_len_ = 0;
+    bk::SamplerParams sampling_;
+};
+
+bool Session::init(std::string& err) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cannot create the session's stream";
+        return false;
+    }
+    for (cudaEvent_t& e : stage_ev_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create an event";
+            return false;
+        }
+    bool ok = true;
+    lay(g_, m_.context(), b_, [&](size_t bytes) { return core::device_take(bufs_, bytes, ok); });
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the session";
+        return false;
+    }
+    if (g_.count(Kind::Moe)) L_ = expert_layout(g_);
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, ((size_t) kStage * 2 * kRows + 32) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the staging";
+        return false;
+    }
+    io_h_ = (int32_t*) h;
+    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    draws_.init(g_.n_vocab, [this](size_t bytes) {
+        bool k = true;
+        return core::device_take(bufs_, bytes, k);
+    });
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        err = "the session's setup failed";
+        return false;
+    }
+    return true;
+}
+
+// The last window's first rows (the position says how many) into the kept states and the convolution histories.
+bool Session::settle(int64_t pos, std::string& err) {
+    const MambaShape& ms = g_.mamba;
+    const int n_mamba = g_.count(Kind::Mamba);
+    const size_t sf = (size_t) ms.heads * ms.head_dim * ms.state;
+    if (pos == 0) {   // a new conversation
+        win_rows_ = 0;
+        win_pos_ = 0;
+        if (n_mamba) {
+            cudaMemsetAsync(b_.gs, 0, (size_t) n_mamba * sf * 4, stream_);
+            cudaMemsetAsync(b_.gconv, 0, (size_t) n_mamba * (ms.conv - 1) * ms.xbc() * 4, stream_);
+        }
+        return true;
+    }
+    if (win_rows_ == 0) {
+        if (pos != win_pos_) {
+            err = "position " + std::to_string((long long) pos) + " is not where the conversation stands (" +
+                  std::to_string((long long) win_pos_) + ")";
+            return false;
+        }
+        return true;
+    }
+    const int64_t kept = pos - win_pos_;
+    if (kept < 1 || kept > win_rows_ || (win_inplace_ && kept != win_rows_)) {
+        err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
+        return false;
+    }
+    const int n = (int) kept;
+    if (n_mamba) {
+        const int64_t xbc = ms.xbc();
+        if (win_inplace_) {
+        } else if (n == win_rows_) {
+            cudaMemcpyAsync(b_.gs, b_.gs_win, (size_t) n_mamba * sf * 4, cudaMemcpyDeviceToDevice, stream_);
+        } else {
+            for (const LayerWeights& w : m_.layers())
+                if (w.b.kind == Kind::Mamba) {
+                    const size_t l = (size_t) w.b.index;
+                    mamba_scan(b_.rec_conv + l * kRows * xbc, b_.rec_dtd + l * kRows * 2 * ms.heads, w.d, b_.gs + l * sf,
+                               b_.gs + l * sf, n, ms, nullptr, stream_);
+                }
+        }
+        mamba_conv_commit(b_.rec_in, (int64_t) kRows * xbc, b_.gconv, n_mamba, n, ms, stream_);
+    }
+    win_pos_ = pos;
+    win_rows_ = 0;
+    return true;
+}
+
+void Session::stage(const int32_t* tokens, int rows, int64_t pos0) {
+    const int s = stage_next_;
+    stage_next_ = (s + 1) % kStage;
+    cudaEventSynchronize(stage_ev_[s]);   // the slot's last copy ran
+    int32_t* h = io_h_ + (size_t) s * 2 * kRows;
+    for (int r = 0; r < rows; ++r) h[r] = tokens[r], h[kRows + r] = (int32_t) (pos0 + r);
+    cudaMemcpyAsync(b_.tok, h, (size_t) rows * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(b_.pos, h + kRows, (size_t) rows * 4, cudaMemcpyHostToDevice, stream_);
+    cudaEventRecord(stage_ev_[s], stream_);
+}
+
+// The layers and the head over `rows` rows at pos0: the head's logits of the last `head` rows.
+void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
+    const int E = g_.n_embd, k = g_.n_used;
+    const MambaShape& ms = g_.mamba;
+    const int64_t xbc = ms.xbc(), ctx = m_.context();
+    const size_t sf = (size_t) ms.heads * ms.head_dim * ms.state;
+    const int qd = g_.n_head * g_.head_dim;
+    void* const st = stream_;
+    const bool inplace = rows == 1;   // a row alone is kept or the conversation starts again: its scan writes the kept states
+    stage(tokens, rows, pos0);
+    bk::PdlScope pdl(true, true);
+    embed_rows(m_.embedding(), b_.tok, rows, E, b_.x, st);
+    // a mixer's update waits for the next layer's norm, which adds it in the same launch
+    const float *upd = nullptr, *e = nullptr, *ew = nullptr;
+    for (const LayerWeights& w : m_.layers()) {
+        residual_norm(b_.x, upd, e, ew, k, w.norm, g_.eps, rows, E, b_.hn, b_.hq, st);
+        dump_rows(m_.diag_dump(), b_.x, (size_t) rows * E, (int) (&w - m_.layers().data()), pos0, stream_);
+        upd = b_.upd, e = nullptr, ew = nullptr;
+        const size_t l = (size_t) w.b.index;
+        const int ld = (int) w.in.rows;
+        if (w.b.kind == Kind::Mamba) {
+            float* conv = b_.rec_conv + l * kRows * xbc;
+            float* dtd = b_.rec_dtd + l * kRows * 2 * ms.heads;
+            bk::native_mxfp8_mmvq(w.in.w, b_.hq, b_.prod, E, ld, rows, st);
+            mamba_conv_prep(b_.prod, ld, w.conv_w, w.conv_b, b_.gconv + l * (ms.conv - 1) * xbc, w.a_log, w.dt_bias, rows, ms,
+                            conv, b_.rec_in + l * kRows * xbc, dtd, st);
+            mamba_scan(conv, dtd, w.d, b_.gs + l * sf, (inplace ? b_.gs : b_.gs_win) + l * sf, rows, ms, b_.y, st);
+            mamba_gate_norm(b_.y, b_.prod, ld, w.ssm_norm, g_.eps, rows, ms, b_.gn, b_.gq, st);
+            bk::native_mxfp8_mmvq(w.out.w, b_.gq, b_.upd, ms.inner(), E, rows, st);
+        } else if (w.b.kind == Kind::Attn) {
+            bk::native_mxfp8_mmvq(w.in.w, b_.hq, b_.prod, E, ld, rows, st);
+            attn_split(b_.prod, ld, b_.pos, rows, g_.n_head, g_.n_kv, g_.head_dim, ctx, b_.q, b_.kc[l], b_.vc[l], st);
+            bk::GqaWindowSeg seg;
+            seg.k_cache = b_.kc[l], seg.v_cache = b_.vc[l];
+            seg.pos0 = pos0, seg.T = rows, seg.hi = pos0 + rows;
+            seg.window = ctx, seg.cap = ctx;
+            seg.causal = true;
+            bk::gqa_window_attn_segs(b_.q, g_.n_head, g_.n_kv, g_.head_dim, &seg, 1, b_.attn_scr, ctx, b_.ao, st);
+            bk::native_quantize_q8_1(b_.ao, b_.aq, qd, rows, st);
+            bk::native_mxfp8_mmvq(w.out.w, b_.aq, b_.upd, qd, E, rows, st);
+        } else {
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+            bk::router_bf16(b_.hn, w.router.w, w.router_bias, rows, ra, b_.rlog, b_.ids, b_.rw, st);
+            // the shared expert, then the routed ones grouped by expert
+            bk::native_mxfp8_mmvq(w.in.w, b_.hq, b_.prod, E, g_.n_ff_shared, rows, st);
+            relu2_q8_1(b_.prod, nullptr, b_.shq, (int64_t) rows * g_.n_ff_shared, st);
+            bk::native_mxfp8_mmvq(w.out.w, b_.shq, b_.upd, g_.n_ff_shared, E, rows, st);
+            bk::moe_plan(b_.ids, rows, k, g_.n_expert, w.experts, b_.ex_ptr, b_.ex_start, b_.ex_ng, b_.ex_dst, b_.ex_tok, st);
+            const int pairs = rows * k;
+            bk::native_expert_grouped(L_, b_.ex_ptr, b_.ex_start, b_.ex_ng, b_.ex_dst, b_.ex_tok, std::min(pairs, g_.n_expert),
+                                      pairs, b_.hq, b_.ex_scr, b_.ex_rows, st);
+            e = b_.ex_rows, ew = b_.rw;
+        }
+    }
+    residual_norm(b_.x, upd, e, ew, k, m_.output_norm(), g_.eps, rows, E, b_.hn, b_.hq, st);
+    dump_rows(m_.diag_dump(), b_.x, (size_t) rows * E, (int) m_.layers().size(), pos0, stream_);
+    if (head > 0)
+        bk::native_mxfp8_mmvq(m_.head().w, (const uint8_t*) b_.hq + (size_t) (rows - head) * bk::native_q8_1_bytes(E, 1), b_.logits,
+                              E, g_.n_vocab, head, st);
+    win_pos_ = pos0;
+    win_rows_ = rows;
+    win_inplace_ = inplace;
+}
+
+bool Session::run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
+    try {
+        forward(tokens, rows, pos0, head);
+    } catch (const std::exception& x) {
+        err = x.what();
+        return false;
+    }
+    return true;
+}
+
+const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
+    bk::SamplerParams sp;
+    if (r.sampling) sp = *r.sampling;
+    else sp.greedy = true;
+    if (!r.sampling) sp.temperature = 0.f;
+    sp.counter += (uint64_t) t0;
+    sp.logit_bias = draws_.bias();
+    history_len_ = r.history != nullptr ? r.history_len : 0;
+    if (history_len_ > 0) {
+        const size_t n = (size_t) kRows * history_len_;
+        if (d_hist_len_ < n) {
+            bool ok = true;
+            d_hist_ = (int32_t*) core::device_take(bufs_, n * 4, ok);
+            if (!ok) {
+                cudaGetLastError();
+                err = "out of device memory for the sampling history";
+                return nullptr;
+            }
+            d_hist_len_ = n;
+        }
+        cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
+                        stream_);
+    }
+    sampling_ = sp;
+    bk::sample_tokens(b_.logits, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, b_.pick, stream_);
+    if (cudaMemcpyAsync(pick_h_, b_.pick, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+        err = "the pick failed";
+        return nullptr;
+    }
+    return pick_h_;
+}
+
+model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (r.n_tokens < 1) return {model::Status::Error, "nemotronh: an empty window"};
+    if (stale_ && r.pos > 0) return stale();
+    if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "nemotronh: the window runs past the context"};
+    std::string err;
+    stale_ = true;   // until the window is in
+    if (!settle(r.pos, err)) return {model::Status::Error, "nemotronh: " + err};
+    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
+        const int n = std::min(kRows, r.n_tokens - t0);
+        const bool last = t0 + n == r.n_tokens;
+        if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "nemotronh: " + err};
+        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
+        const int head = !want ? 0 : r.row_tokens ? n : 1;
+        if (!run(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "nemotronh: " + err};
+        head_rows_ = head;
+        if (!want) continue;
+        const int32_t* p = draw(r, t0, head, err);
+        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "nemotronh: the pick failed"};
+        if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
+        if (last && r.next_token) *r.next_token = p[head - 1];
+        if (last && r.logits &&
+            core::device_copy(r.logits, b_.logits + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
+                              cudaMemcpyDeviceToHost) != cudaSuccess)
+            return {model::Status::Error, "nemotronh: copying the logits failed"};
+    }
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "nemotronh: the window failed"};
+    stale_ = false;
+    return {};
+}
+
+model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (stale_ && r.pos > 0) return stale();
+    if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "nemotronh: the prompt runs past the context"};
+    std::string err;
+    stale_ = true;   // until the rows are in
+    if (!settle(r.pos, err)) return {model::Status::Error, "nemotronh: " + err};
+    int t0 = 0;
+    while (t0 < r.n_tokens) {
+        if (r.stop && r.stop()) break;
+        const int n = std::min(kRows, r.n_tokens - t0);
+        if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "nemotronh: " + err};
+        if (!run(r.tokens + t0, n, r.pos + t0, 0, err)) return {model::Status::Error, "nemotronh: " + err};
+        t0 += n;
+        if (r.progress && (t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+            cudaStreamSynchronize(stream_);
+            r.progress(t0);
+        }
+    }
+    head_rows_ = 0;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "nemotronh: the prompt failed"};
+    if (t0 == r.n_tokens) stale_ = false;
+    return {};
+}
+
+model::Result Session::set_logit_bias(const float* bias) {
+    std::string e;
+    if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "nemotronh: " + e};
+    return {};
+}
+
+model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    std::string e;
+    if (row < 0 || row >= head_rows_) return {model::Status::Error, "nemotronh: the row is not in the last window"};
+    int32_t t = 0;
+    const core::HeadRows h{b_.logits, stream_, d_hist_, history_len_};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, b_.pick + 40, &t, e))
+        return {model::Status::Error, "nemotronh: " + e};
+    token = t;
+    return {};
+}
+
+model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    if (row0 < 0 || n < 1 || row0 + n > head_rows_)
+        return {model::Status::Error, "nemotronh: the session keeps the last window's logits only"};
+    float* d_out = b_.lp + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
+    const core::HeadRows h{b_.logits, stream_, d_hist_, history_len_};
+    if (draws_.logprobs(h, row0, n, picks, top, b_.lp, d_out, b_.pick + 16, out) != core::HeadDraws::Logprobs::ok)
+        return {model::Status::Error, "nemotronh: the log probabilities failed"};
+    return {};
+}
+
+model::Result Session::copy_logits(int row, float* out) {
+    if (row < 0 || row >= head_rows_) return {model::Status::Error, "nemotronh: no logits for that row"};
+    if (core::device_copy(out, b_.logits + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return {model::Status::Error, "nemotronh: copying the logits failed"};
+    return {};
+}
+
+}  // namespace
+
+uint64_t session_bytes(const Geometry& g, int64_t context) {
+    Bufs b;
+    uint64_t total = 0;
+    lay(g, context, b, [&](size_t bytes) {
+        total += std::max<size_t>(bytes, 16);
+        return (void*) nullptr;
+    });
+    return total;
+}
+
+std::unique_ptr<model::ModelSession> make_session(NemotronhModel& model, std::string& err) {
+    auto s = std::make_unique<Session>(model);
+    if (!s->init(err)) return nullptr;
+    return s;
+}
+
+}  // namespace basalt::models::nemotronh

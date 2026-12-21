@@ -58,6 +58,7 @@ public:
     const Mx8& head() const { return head_; }
     const float* output_norm() const { return output_norm_; }
     int device() const { return device_; }
+    const std::string& diag_dump() const { return diag_dump_; }   ///< LoadRequest::diag_dump: empty, or the dumps' directory
 
 private:
     void* device_buf(uint64_t bytes);
@@ -73,6 +74,7 @@ private:
     Mx8 head_;
     const float* output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0, expert_bytes_ = 0;
+    std::string diag_dump_;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
 };
