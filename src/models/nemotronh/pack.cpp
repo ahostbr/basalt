@@ -56,7 +56,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.mamba.groups = (int) num("ssm.group_count");
     g.mamba.state = (int) num("ssm.state_size");
     g.mamba.conv = (int) num("ssm.conv_kernel");
-    g.mamba.dt_min = (float) num("ssm.time_step_min");
     g.n_expert = (int) num("expert_count");
     g.n_used = (int) num("expert_used_count");
     g.n_ff_exp = (int) num("expert_feed_forward_length");

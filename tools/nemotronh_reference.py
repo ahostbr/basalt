@@ -136,7 +136,6 @@ class Model:
         self.m_groups, self.m_state, self.m_conv = kv[A + "ssm.group_count"], kv[A + "ssm.state_size"], kv[A + "ssm.conv_kernel"]
         self.m_inner = self.m_heads * self.m_hd
         self.m_xbc = self.m_inner + 2 * self.m_groups * self.m_state
-        self.dt_min = float(kv[A + "ssm.time_step_min"])
         self.n_expert, self.top_k = kv[A + "expert_count"], kv[A + "expert_used_count"]
         self.ff, self.scale = kv[A + "expert_feed_forward_length"], float(kv[A + "expert_weights_scale"])
         self.moe_index = {i: n for n, i in enumerate(i for i, k in enumerate(self.pattern) if k == "E")}
@@ -161,7 +160,7 @@ class Model:
         cw = w.get(b + "ssm_conv")                                    # [xbc][K]: tap K - 1 is the current row
         xbc = F.silu(sum(seq[k:k + T] * cw[:, k] for k in range(K)) + w.get(b + "ssm_conv_bias"))
         xs, B, C = xbc.split([self.m_inner, G * N, G * N], dim=-1)
-        dt = torch.clamp(F.softplus(dt + w.get(b + "ssm_dt_bias")), min=self.dt_min)
+        dt = F.softplus(dt + w.get(b + "ssm_dt_bias"))
         A = -torch.exp(w.get(b + "ssm_a_log"))
         D = w.get(b + "ssm_d")
         state = self.ssm.get(i, torch.zeros(H, P, N))

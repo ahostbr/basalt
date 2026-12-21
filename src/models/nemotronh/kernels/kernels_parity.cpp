@@ -147,7 +147,7 @@ void mamba(const nh::MambaShape& s, const char* name, cudaStream_t st) {
         }
         for (int h = 0; h < H; ++h) {
             const float raw = proj[(size_t) r * ld + inner + xbc + h] + dt_bias[h];
-            const float dt = std::fmax(raw > 20.0f ? raw : std::log1p(std::exp(raw)), s.dt_min);
+            const float dt = raw > 20.0f ? raw : std::log1p(std::exp(raw));
             dtd[(size_t) r * 2 * H + h] = dt;
             dtd[(size_t) r * 2 * H + H + h] = std::exp(-dt * std::exp(a_log[h]));
         }

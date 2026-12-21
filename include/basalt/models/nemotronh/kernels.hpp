@@ -34,7 +34,6 @@ struct MambaShape {
     int heads = 64, head_dim = 64;   ///< inner() = heads * head_dim
     int groups = 8, state = 128;     ///< B and C hold groups * state values each; a group serves heads / groups heads
     int conv = 4;                    ///< the causal convolution's taps
-    float dt_min = 0.001f;
     int inner() const { return heads * head_dim; }
     int xbc() const { return inner() + 2 * groups * state; }
     int proj() const { return 2 * inner() + 2 * groups * state + heads; }
@@ -46,7 +45,7 @@ bool mamba_supported(const MambaShape& s);
 /// The causal depthwise convolution with bias of each row's xBC (proj rows `ld` apart) and SiLU into conv [rows][xbc]:
 /// channel c of row r sums w[c][j] * its input conv - 1 - j rows back, the inputs before the call from `hist`
 /// ([conv - 1][xbc], oldest first, left as it is); w is [xbc][conv]. The rows' inputs are copied to in_copy [rows][xbc].
-/// dtd[r] = [dt | decay] per head: dt = max(softplus(proj dt + dt_bias), dt_min), decay = exp(-dt exp(a_log)).
+/// dtd[r] = [dt | decay] per head: dt = softplus(proj dt + dt_bias), decay = exp(-dt exp(a_log)).
 void mamba_conv_prep(const float* proj, int64_t ld, const float* w, const float* bias, const float* hist, const float* a_log,
                      const float* dt_bias, int rows, const MambaShape& s, float* conv, float* in_copy, float* dtd,
                      void* stream);

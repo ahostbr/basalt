@@ -125,7 +125,6 @@ class Geometry:
         self.m_conv = int(c["conv_kernel"])
         self.m_xbc = self.m_inner + 2 * self.m_groups * self.m_state
         self.m_in = 2 * self.m_inner + 2 * self.m_groups * self.m_state + self.m_heads
-        self.dt_min = float(c["time_step_min"])
         self.n_head = int(c["num_attention_heads"])
         self.n_kv = int(c["num_key_value_heads"])
         self.hd = int(c["head_dim"])
@@ -317,7 +316,6 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str) -> dict:
         A + "ssm.group_count": g.m_groups,
         A + "ssm.state_size": g.m_state,
         A + "ssm.conv_kernel": g.m_conv,
-        A + "ssm.time_step_min": C.f32(g.dt_min),
         A + "expert_count": g.n_expert,
         A + "expert_used_count": g.top_k,
         A + "expert_feed_forward_length": g.ff,

@@ -145,7 +145,7 @@ __global__ void __launch_bounds__(kThreads) mamba_conv_prep_kernel(const float* 
                                                                     const float* __restrict__ hist,
                                                                     const float* __restrict__ a_log,
                                                                     const float* __restrict__ dt_bias, int inner, int xbc,
-                                                                    int heads, int taps, float dt_min,
+                                                                    int heads, int taps,
                                                                     float* __restrict__ conv, float* __restrict__ in_copy,
                                                                     float* __restrict__ dtd) {
     const int r = blockIdx.y, c = blockIdx.x * kThreads + threadIdx.x;
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(kThreads) mamba_conv_prep_kernel(const float* 
     }
     if (blockIdx.x == 0)
         for (int h = threadIdx.x; h < heads; h += kThreads) {
-            const float dt = fmaxf(softplusf(proj[(size_t) r * ld + inner + xbc + h] + dt_bias[h]), dt_min);
+            const float dt = softplusf(proj[(size_t) r * ld + inner + xbc + h] + dt_bias[h]);
             dtd[(size_t) r * 2 * heads + h] = dt;
             dtd[(size_t) r * 2 * heads + heads + h] = expf(-dt * expf(a_log[h]));
         }
@@ -299,7 +299,7 @@ void mamba_conv_prep(const float* proj, int64_t ld, const float* w, const float*
     if (rows <= 0) return;
     if (!mamba_supported(s)) throw std::runtime_error("nemotronh mamba_conv_prep: an unsupported shape");
     bk::launch_pdl(mamba_conv_prep_kernel, dim3(blocks(s.xbc()), (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, proj,
-                   ld, w, bias, hist, a_log, dt_bias, s.inner(), s.xbc(), s.heads, s.conv, s.dt_min, conv, in_copy, dtd);
+                   ld, w, bias, hist, a_log, dt_bias, s.inner(), s.xbc(), s.heads, s.conv, conv, in_copy, dtd);
     check("mamba_conv_prep");
 }
 
