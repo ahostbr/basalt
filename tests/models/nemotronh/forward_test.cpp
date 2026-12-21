@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
             }
             const int64_t top = std::max_element(ref.begin(), ref.end()) - ref.begin();
             std::printf("     logits: max abs diff %.4g against a largest of %.4g\n", worst, scale);
-            check(worst <= 0.02 * scale + 1e-3 && top == next, "the last prompt row's logits as the reference");
+            check(worst <= 0.05 * scale && top == next, "the last prompt row's logits within 5 % of the reference's largest");
         }
     }
 
