@@ -112,6 +112,12 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
 
+From a Nemotron-H NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_nemotronh.py)
+  --checkpoint DIR   a Model Optimizer NVFP4 checkpoint of NVIDIA's Nemotron-H with a routed MoE (model_type nemotron_h):
+                     the routed experts keep their NVFP4 codes and scales (type 40 blocks); the Mamba2, attention and
+                     shared-expert projections and the head are rounded once from BF16 to MXFP8; routers and the token
+                     embedding stay BF16; tokenizer and metadata from the checkpoint's files
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -875,6 +881,12 @@ def main():
                 ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "nemotron_h":
+            if a.head or a.dflash2 or a.drafter:
+                ap.error("a Nemotron-H --checkpoint takes only --out, --name, --workers and --force")
+            import checkpoint_nemotronh as NH
+            NH.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
             if a.drafter or a.head:
