@@ -1,8 +1,10 @@
 // Nemotron-H adapter: registers the architecture, validates and describes the file from its `nemotronh.*` metadata, and
 // loads the pack into a NemotronhModel.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/models/nemotronh/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/nemotronh/adapter.hpp"
@@ -37,15 +39,37 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the attention layers' caches
     model::KvFormats kv_formats() const override { return {{"fp16"}}; }
-    int planned_spec(const program::CommonOptions&) const override { return 0; }
+    // the pack's DFlash 2 drafter runs in windows of its block unless --spec says otherwise (0 or 1: plain decode)
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
+        return draft_block(o.model);
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt nemotronh")) return code;
-        if (o.spec_given && o.spec >= 2) basalt::log::warn("basalt nemotronh", "--spec %d off: the model has no drafter", o.spec);
-        o.spec = 0;
+        const int block = draft_block(o.model);
+        if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
+            basalt::log::error("basalt nemotronh", "--spec %d: 0 (off) to %d", o.spec, kRows);
+            return 2;
+        }
+        if (!o.spec_given) o.spec = block;
+        if (o.spec >= 2 && block == 0) {
+            basalt::log::warn("basalt nemotronh", "--spec %d off: the pack has no drafter", o.spec);
+            o.spec = 0;
+        }
         return std::nullopt;
     }
     // <|im_end|> ends a turn and </s> the text; <|im_start|> opens a message, the role word after it.
     model::TokenNames token_names() const override { return {{"<|im_end|>", "</s>"}, "<|im_start|>", "", "", "assistant", "system"}; }
+
+private:
+    // the drafter's block (its widest window) when the pack holds one, else 0
+    static int draft_block(const std::string& path) {
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        const core::Json* n = kv ? kv->get("nemotronh.dflash.block_size") : nullptr;
+        return n ? std::min(kRows, (int) n->num()) : 0;
+    }
 };
 
 }  // namespace
