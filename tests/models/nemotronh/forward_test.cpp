@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,6 +109,19 @@ int main(int argc, char** argv) {
     while (agree < (int) run.size() && run[(size_t) agree] == want[(size_t) agree + 1]) ++agree;
     check(agree == (int) run.size(),
           "greedy: " + std::to_string(agree) + " of " + std::to_string(run.size()) + " tokens after it as the reference");
+    std::string ids;
+    for (int32_t t : run) ids += (ids.empty() ? "" : ",") + std::to_string(t);
+    std::printf("     greedy ids: %s\n", ids.c_str());
+    if (const char* more = std::getenv("BASALT_NEMOTRONH_TIME")) {   // N more one-row windows, timed
+        const int count = std::atoi(more);
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::vector<int32_t> timed = greedy(run.back(), n + (int64_t) run.size(), count);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("     %d one-row windows in %.3f s: %.1f tok/s\n", count, s, count / s);
+        std::string tids;
+        for (int32_t t : timed) tids += (tids.empty() ? "" : ",") + std::to_string(t);
+        std::printf("     timed ids: %s\n", tids.c_str());
+    }
 
     if (argc > 4) {
         std::ifstream f(argv[4], std::ios::binary | std::ios::ate);

@@ -88,11 +88,9 @@ class PackWeights:
         self.kv = self.meta["gguf_kv"]
         self.tens = self.meta["tensors"]
         self.gpath, self.goff, _ = self.mf.at("gguf")
-        self.gmap = np.memmap(self.gpath, dtype=np.uint8, mode="r")
         self.elayers = {}
         if "experts" in self.mf.names():
             self.epath, self.eoff, self.esize = self.mf.at("experts")
-            self.emap = np.memmap(self.epath, dtype=np.uint8, mode="r", offset=self.eoff, shape=(self.esize,))
             for line in self.mf.read("experts.layout").decode().splitlines():
                 if line.startswith("#") or not line.strip():
                     continue
@@ -105,7 +103,7 @@ class PackWeights:
             return self.cache[name]
         t = self.tens[name]
         shape = list(reversed(t["shape"]))
-        raw = np.asarray(self.gmap[self.goff + t["offset"]:self.goff + t["offset"] + t["bytes"]])
+        raw = np.fromfile(self.gpath, dtype=np.uint8, count=t["bytes"], offset=self.goff + t["offset"])
         if t["type"] == "F32":
             v = torch.from_numpy(raw.view("<f4").copy()).reshape(shape)
         elif t["type"] == "BF16":
@@ -120,7 +118,7 @@ class PackWeights:
     def expert(self, layer: int, e: int, h: int, ff: int) -> tuple[torch.Tensor, torch.Tensor]:
         """(up [ff][h], down [h][ff]) of expert `e` of MoE layer `layer` (its index among the MoE layers)."""
         off, blob = self.elayers[layer]
-        raw = np.asarray(self.emap[off + e * blob:off + (e + 1) * blob])
+        raw = np.fromfile(self.epath, dtype=np.uint8, count=blob, offset=self.eoff + off + e * blob)
         up_b, dn_b = ff * (h // 64 * 36), h * (ff // 64 * 36)
         tail = raw[up_b + dn_b:up_b + dn_b + 16].view("<f4")
         return nvfp4_dequant(raw[:up_b], ff, h, float(tail[1])), nvfp4_dequant(raw[up_b:up_b + dn_b], h, ff, float(tail[2]))
@@ -142,7 +140,6 @@ class Model:
         self.n_expert, self.top_k = kv[A + "expert_count"], kv[A + "expert_used_count"]
         self.ff, self.scale = kv[A + "expert_feed_forward_length"], float(kv[A + "expert_weights_scale"])
         self.moe_index = {i: n for n, i in enumerate(i for i, k in enumerate(self.pattern) if k == "E")}
-        self.experts: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self.reset()
 
     def reset(self):
@@ -228,13 +225,10 @@ class Model:
         xq = act(x)
         out = act(relu2(xq @ w.get(b + "shexp_up").T)) @ w.get(b + "shexp_down").T
         li = self.moe_index[i]
-        for t in range(x.shape[0]):
-            for j in range(self.top_k):
-                e = int(idx[t, j])
-                if (li, e) not in self.experts:
-                    self.experts[(li, e)] = w.expert(li, e, self.h, self.ff)
-                up, dn = self.experts[(li, e)]
-                out[t] += wt[t, j] * (dn @ act(relu2(up @ xq[t])))
+        for e in idx.unique().tolist():   # one expert in memory at a time: the release's are 40 MB each as float
+            up, dn = w.expert(li, e, self.h, self.ff)
+            t, j = (idx == e).nonzero(as_tuple=True)
+            out[t] += wt[t, j, None] * (act(relu2(xq[t] @ up.T)) @ dn.T)
         return out
 
     def forward(self, tokens, dump=None) -> torch.Tensor:
