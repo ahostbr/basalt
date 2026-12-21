@@ -883,8 +883,8 @@ def main():
             MG.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "nemotron_h":
-            if a.head or a.dflash2 or a.drafter:
-                ap.error("a Nemotron-H --checkpoint takes only --out, --name, --workers and --force")
+            if a.head or a.dflash2:
+                ap.error("a Nemotron-H --checkpoint takes only --out, --drafter, --name, --workers and --force")
             import checkpoint_nemotronh as NH
             NH.build(a, Job, fingerprint, die)
             return

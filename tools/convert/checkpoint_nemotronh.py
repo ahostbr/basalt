@@ -13,6 +13,17 @@ tools/convert/convert.py.
                         - norms, convolutions, Mamba2's A_log / D / dt_bias, router biases: F32
   tokenizer/*, meta   from config.json and the tokenizer files
 
+--drafter DIR adds a DFlash 2 block drafter for the model (a DFlash2DraftModel release: config.json and one
+model.safetensors of BF16 tensors) as dflash.* tensors of the gguf section:
+  dflash.fc.J         the feature projection [H][T H] cut by columns into one [H][H] matrix per target layer J
+  dflash.blk.L.attn_q / attn_k / attn_v / attn_output / ffn_gate / ffn_up / ffn_down / attn_conv.weight /
+  ffn_conv.weight, dflash.selector.hidden
+                      MXFP8 as the model's own projections
+  dflash.selector.pred / succ
+                      the selector's codebooks [vocab][rank], BF16 as stored
+  the norms and the convolutions' base kernels [2][2][H]: F32
+The drafter has no embedding or head: it reads the model's.
+
 Needs numpy.
 """
 from __future__ import annotations
@@ -182,19 +193,24 @@ class Plan:
         self.bf16("token_embd", TEXT + "embeddings.weight", [g.vocab, H])
         self.mx("output", ["lm_head.weight"], [g.vocab], H)
 
-    def f32(self, name, src, shape, src_shape=None):
-        self.ck.need(src, ("BF16", "F32"), src_shape or shape)
-        self.items.append((name, "F32", shape, lambda: self.ck.values(src).astype("<f4").tobytes(), "f32"))
+    def f32(self, name, src, shape, src_shape=None, ck=None):
+        ck = ck or self.ck
+        ck.need(src, ("BF16", "F32"), src_shape or shape)
+        self.items.append((name, "F32", shape, lambda: ck.values(src).astype("<f4").tobytes(), "f32"))
 
-    def bf16(self, name, src, shape):
-        self.ck.need(src, "BF16", shape)
-        self.items.append((name, "BF16", shape, lambda: self.ck.raw(src).tobytes(), "bf16"))
+    def bf16(self, name, src, shape, ck=None):
+        ck = ck or self.ck
+        ck.need(src, "BF16", shape)
+        self.items.append((name, "BF16", shape, lambda: ck.raw(src).tobytes(), "bf16"))
 
-    def mx(self, name, srcs, rows, cols):
-        """BF16 matrices stacked by rows into one MXFP8 matrix, zero rows added up to a multiple of 16."""
+    def mx(self, name, srcs, rows, cols, ck=None, col0=0, src_cols=None):
+        """BF16 matrices stacked by rows into one MXFP8 matrix, zero rows added up to a multiple of 16. `col0`,
+        `src_cols`: the matrix is columns col0 .. col0 + cols - 1 of sources src_cols wide."""
+        ck = ck or self.ck
         for s, r in zip(srcs, rows):
-            self.ck.need(s, "BF16", [r, cols])
-        self.items.append((name, "MXFP8", [pad16(sum(rows)), cols], ("mx", srcs, rows, cols), "mxfp8_own"))
+            ck.need(s, "BF16", [r, src_cols or cols])
+        self.items.append((name, "MXFP8", [pad16(sum(rows)), cols], ("mx", srcs, rows, cols, ck, col0, src_cols or cols),
+                           "mxfp8_own"))
 
     @staticmethod
     def type_bytes(type_name, shape):
@@ -202,14 +218,14 @@ class Plan:
         return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
     def mx_jobs(self, spec):
-        _, srcs, rows, cols = spec
+        _, srcs, rows, cols, ck, col0, src_cols = spec
         for s, r in zip(srcs, rows):
-            path, off, _, _, _ = self.ck.t[s]
+            path, off, _, _, _ = ck.t[s]
             for r0 in range(0, r, ROWS_PER_JOB):
-                yield ("mx", path, off, r0, min(r, r0 + ROWS_PER_JOB), cols)
+                yield ("mx", path, off, r0, min(r, r0 + ROWS_PER_JOB), cols, col0, src_cols)
 
     def mx_chunks(self, pool, name, spec):
-        _, _, rows, cols = spec
+        _, _, rows, cols = spec[:4]
         for blob in S.bounded_imap(pool, _job, self.mx_jobs(spec), 8):
             if isinstance(blob, str):
                 raise S.ConvertError(f"{name}: {blob}")
@@ -222,9 +238,10 @@ class Plan:
 def _job(args):
     kind = args[0]
     if kind == "mx":
-        _, path, off, r0, r1, cols = args
-        raw = np.fromfile(path, dtype="<u2", count=(r1 - r0) * cols, offset=off + r0 * cols * 2)
-        w = (raw.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(r1 - r0, cols)
+        _, path, off, r0, r1, cols, col0, src_cols = args
+        raw = np.fromfile(path, dtype="<u2", count=(r1 - r0) * src_cols, offset=off + r0 * src_cols * 2)
+        raw = np.ascontiguousarray(raw.reshape(r1 - r0, src_cols)[:, col0:col0 + cols])
+        w = (raw.astype(np.uint32) << np.uint32(16)).view(np.float32)
         try:
             return mxfp8_rows(w)
         except S.ConvertError as e:
@@ -241,6 +258,109 @@ def _job(args):
             out.append(tail)
         return b"".join(out)
     return f"unknown job {kind}"
+
+
+D_MX = {   # pack suffix under dflash.blk.L. -> release name under layers.L.
+    "attn_q": "self_attn.q_proj.weight", "attn_k": "self_attn.k_proj.weight", "attn_v": "self_attn.v_proj.weight",
+    "attn_output": "self_attn.o_proj.weight", "ffn_gate": "mlp.gate_proj.weight", "ffn_up": "mlp.up_proj.weight",
+    "ffn_down": "mlp.down_proj.weight", "attn_conv.weight": "attention_conv.kernel_projection.weight",
+    "ffn_conv.weight": "mlp_conv.kernel_projection.weight",
+}
+D_F32 = {   # the same for the vectors: (release name, values; 0: the model's width)
+    "attn_norm": ("input_layernorm.weight", 0), "ffn_norm": ("post_attention_layernorm.weight", 0),
+    "attn_q_norm": ("self_attn.q_norm.weight", 1), "attn_k_norm": ("self_attn.k_norm.weight", 1),
+    "attn_conv.base": ("attention_conv.base_kernel", 4), "ffn_conv.base": ("mlp_conv.base_kernel", 4),
+}
+
+
+class DraftGeometry:
+    """The drafter's shape from its config.json, checked against the model's and against what the engine runs."""
+
+    def __init__(self, dck: Checkpoint, g: Geometry):
+        c = dck.config
+        if c.get("architectures") != ["DFlash2DraftModel"]:
+            raise S.ConvertError(f"{dck.dir}: not a DFlash2DraftModel")
+        dc = c.get("dflash_config") or {}
+        self.layers = int(c["num_hidden_layers"])
+        self.h, self.ff, self.vocab = int(c["hidden_size"]), int(c["intermediate_size"]), int(c["vocab_size"])
+        self.n_head, self.n_kv, self.hd = int(c["num_attention_heads"]), int(c["num_key_value_heads"]), int(c["head_dim"])
+        self.eps = float(c["rms_norm_eps"])
+        rope = c.get("rope_parameters") or {}
+        self.theta = float(rope.get("rope_theta", c.get("rope_theta", 0)))
+        self.window = int(c["sliding_window"])
+        self.causal = bool(c.get("is_causal", False))
+        self.block = int(dc["block_size"])
+        self.mask = int(dc["mask_token_id"])
+        self.targets = [int(t) for t in dc["target_layer_ids"]]
+        self.conv_kernel, self.conv_group = int(dc["conv_kernel_size"]), int(dc["conv_group_size"])
+        self.rank, self.top_k = int(dc["selector_rank"]), int(dc["selector_top_k"])
+        if self.h != g.h or self.vocab != g.vocab or int(c.get("draft_vocab_size", self.vocab)) != g.vocab:
+            raise S.ConvertError(f"{dck.dir}: the drafter's width or vocabulary differs from the model's")
+        if not self.targets or self.targets != sorted(set(self.targets)) or self.targets[0] < 0 \
+                or self.targets[-1] >= len(g.pattern) - 1:
+            raise S.ConvertError(f"{dck.dir}: target layers {self.targets}; the engine taps rising layers before the last")
+        for k, want in (("hidden_act", "silu"), ("attention_bias", False), ("use_gemma_norm", False),
+                        ("attention_sink_bias", False), ("has_embed_tokens", False), ("use_sliding_window", True)):
+            if c.get(k, want) != want:
+                raise S.ConvertError(f"{dck.dir}: {k} = {c.get(k)!r}; the engine runs {want!r}")
+        for k, want in (("output_multiplier", 1.0), ("final_logit_softcapping", None), ("projector_type", None),
+                        ("attention_value_scale", None), ("attention_sink_bias", False), ("attention_mode", "gqa")):
+            if dc.get(k, want) != want:
+                raise S.ConvertError(f"{dck.dir}: dflash_config.{k} = {dc.get(k)!r}; the engine runs {want!r}")
+        if set(c.get("layer_types", [])) != {"sliding_attention"} or rope.get("rope_type", "default") != "default" \
+                or rope.get("use_fope", False) or float(rope.get("partial_rotary_factor", 1.0)) != 1.0 or self.theta <= 0:
+            raise S.ConvertError(f"{dck.dir}: the engine runs sliding-window layers with the default rotation of whole heads")
+        if self.conv_kernel != 2 or self.h % self.conv_group or (4 * self.h // self.conv_group) % 16:
+            raise S.ConvertError(f"{dck.dir}: the engine runs two-tap convolutions over whole groups")
+        if not 0 <= self.mask < self.vocab or not 2 <= self.block <= 16:
+            raise S.ConvertError(f"{dck.dir}: mask token {self.mask} or block {self.block} out of range")
+        if not 1 <= self.top_k <= 64 or self.rank % 32 or not 0 < self.rank <= 1024:
+            raise S.ConvertError(f"{dck.dir}: selector rank {self.rank} / top-k {self.top_k}")
+        if self.hd != 128 or self.n_head % self.n_kv or self.ff % 128 or (self.n_head * self.hd) % 128:
+            raise S.ConvertError(f"{dck.dir}: the engine runs heads of 128 and MXFP8 rows of whole 128-value blocks")
+
+    def kv(self) -> dict:
+        A = ARCH + ".dflash."
+        return {A + "block_count": self.layers, A + "block_size": self.block, A + "mask_token_id": self.mask,
+                A + "target_layers": self.targets, A + "conv_kernel": self.conv_kernel, A + "conv_group": self.conv_group,
+                A + "selector_rank": self.rank, A + "selector_top_k": self.top_k, A + "sliding_window": self.window,
+                A + "causal": int(self.causal), A + "attention.head_count": self.n_head,
+                A + "attention.head_count_kv": self.n_kv, A + "attention.key_length": self.hd,
+                A + "feed_forward_length": self.ff, A + "rope.freq_base": C.f32(self.theta),
+                A + "attention.layer_norm_rms_epsilon": C.f32(self.eps)}
+
+
+def add_drafter(plan: Plan, dck: Checkpoint) -> DraftGeometry:
+    """The drafter's tensors appended to `plan` from the drafter release `dck`."""
+    dg = DraftGeometry(dck, plan.g)
+    H, n = dg.h, len(dg.targets)
+    qd, kd, dyn = dg.n_head * dg.hd, dg.n_kv * dg.hd, 4 * H // dg.conv_group
+    for j in range(n):
+        plan.mx(f"dflash.fc.{j}", ["fc.weight"], [H], H, ck=dck, col0=j * H, src_cols=n * H)
+    plan.f32("dflash.hidden_norm", "hidden_norm.weight", [H], ck=dck)
+    plan.f32("dflash.norm", "norm.weight", [H], ck=dck)
+    plan.mx("dflash.selector.hidden", ["candidate_selector.hidden_projection.weight"], [dg.rank], H, ck=dck)
+    plan.bf16("dflash.selector.pred", "candidate_selector.predecessor_codebook", [dg.vocab, dg.rank], ck=dck)
+    plan.bf16("dflash.selector.succ", "candidate_selector.successor_codebook", [dg.vocab, dg.rank], ck=dck)
+    shapes = {"attn_q": (qd, H), "attn_k": (kd, H), "attn_v": (kd, H), "attn_output": (H, qd), "ffn_gate": (dg.ff, H),
+              "ffn_up": (dg.ff, H), "ffn_down": (H, dg.ff), "attn_conv.weight": (dyn, H), "ffn_conv.weight": (dyn, H)}
+    used = {"fc.weight", "hidden_norm.weight", "norm.weight"} | {s for s in dck.t if s.startswith("candidate_selector.")}
+    for l in range(dg.layers):
+        P, b = f"layers.{l}.", f"dflash.blk.{l}."
+        for suf, src in D_MX.items():
+            rows, cols = shapes[suf]
+            plan.mx(b + suf, [P + src], [rows], cols, ck=dck)
+            used.add(P + src)
+        for suf, (src, kind) in D_F32.items():
+            if kind == 4:
+                plan.f32(b + suf, P + src, [4 * H], src_shape=[2, 2, H], ck=dck)
+            else:
+                plan.f32(b + suf, P + src, [dg.hd if kind else H], ck=dck)
+            used.add(P + src)
+    left = sorted(set(dck.t) - used)
+    if left:
+        raise S.ConvertError("drafter tensors with no pack counterpart: " + ", ".join(left[:8]))
+    return dg
 
 
 class Experts:
@@ -341,9 +461,13 @@ def build(a, Job, fingerprint, die) -> None:
         ck = Checkpoint(a.checkpoint)
         g = Geometry(ck)
         plan = Plan(ck, g)
+        dck = Checkpoint(a.drafter, single=True) if getattr(a, "drafter", None) else None
+        dg = add_drafter(plan, dck) if dck else None
         experts = Experts(ck, g)
         name = a.name or "Nemotron-H NVFP4"
         kv = model_kv(ck, g, name)
+        if dg:
+            kv.update(dg.kv())
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -402,6 +526,12 @@ def build(a, Job, fingerprint, die) -> None:
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },
             }
+            if dck:
+                meta["drafter"] = {"dir": dck.dir.name,
+                                   "config_sha256": hashlib.sha256((dck.dir / "config.json").read_bytes()).hexdigest(),
+                                   "sources": [{"path": p.name, "size": p.stat().st_size,
+                                                "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
+                                               for p in dck.shards]}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
