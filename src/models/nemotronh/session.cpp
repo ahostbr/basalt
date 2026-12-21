@@ -293,6 +293,8 @@ private:
     int32_t* draft_h_ = nullptr;  // pinned: a block's tokens [kRows], its positions [kRows][3], the drafts [kRows], their chances
     int64_t ring_from_ = 0, ring_end_ = 0;
     int pending_ = 0;
+    std::map<uint64_t, core::CapturedGraph> dgraphs_;   // a block's pass by its rows and drafts
+    std::set<uint64_t> ddirect_, dnocapture_;
     int stage_next_ = 0;
     // the last window: where it began, its rows (0: settled), whether its scan wrote the kept states themselves
     int64_t win_pos_ = 0;
@@ -559,13 +561,12 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     for (int t = 1; t < R; ++t) h[t] = dg.mask_id;
     for (int t = 0; t < R; ++t) h[kRows + t * 3] = h[kRows + t * 3 + 1] = h[kRows + t * 3 + 2] = (int32_t) (pos + t);
     void* const st = stream_;
-    try {
-        cudaMemcpyAsync(db_.tok, h, (size_t) R * 4, cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(db_.bpos, h + kRows, (size_t) R * 12, cudaMemcpyHostToDevice, stream_);
-        const bk::PdlScope pdl(true, true);
+    // the block's pass; `on_card`: the block's position read from the card (a graph of it serves every block of its rows)
+    const auto pass = [&](bool on_card) {
         embed_rows(m_.embedding(), db_.tok, R, E, db_.s.x, st);
         DraftOps ops{dw, dg, E, db_.s.xn, db_.up, db_.act, st};
-        const spec::dflash2::Seg seg{db_.rk.data(), db_.rv.data(), pos, R, db_.cells, ring_from_, nullptr};
+        const spec::dflash2::Seg seg{db_.rk.data(), db_.rv.data(), on_card ? 0 : pos,       R,      db_.cells,
+                                     on_card ? 0 : ring_from_,   on_card ? db_.bpos : nullptr};
         const int r0[2] = {0, R};
         spec::dflash2::block_layers(ops, dg.layers, dshape_, db_.s, &seg, 1, r0, R, db_.cells, stream_);
         // the drafts' rows: normed, the model's head, the selector's projection, the path through each row's candidates
@@ -575,6 +576,37 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         bk::row_logprobs(db_.hraw, nd, g_.n_vocab, db_.tok + 1, dg.top_k, db_.lp, db_.lp_scratch, st);
         bk::candidate_path(db_.lp, bk::kLogprobStride, dg.top_k, db_.sel, dw.pred, dw.succ, dg.rank, db_.tok, nd, db_.ids, db_.conf,
                            bk::CandidateDraw{}, st, nullptr, nullptr, db_.pairs);
+    };
+    try {
+        cudaMemcpyAsync(db_.tok, h, (size_t) R * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(db_.bpos, h + kRows, (size_t) R * 12, cudaMemcpyHostToDevice, stream_);
+        const bk::PdlScope pdl(true, true);
+        // a graph by the block's rows, as a window's by its shape; rings that do not start at 0 run direct
+        const uint64_t key = ((uint64_t) R << 8) | (uint64_t) nd;
+        std::string err;
+        const auto it = dgraphs_.find(key);
+        if (it != dgraphs_.end()) {
+            if (!it->second.launch(stream_, err)) throw std::runtime_error(err);
+        } else if (ring_from_ != 0 || !m_.diag_dump().empty() || ddirect_.insert(key).second || dnocapture_.count(key) != 0) {
+            pass(false);
+        } else {
+            core::CapturedGraph gr;
+            bool ok = gr.begin(stream_, err);
+            if (ok) {
+                pass(true);
+                ok = gr.end(stream_, err) && gr.launch(stream_, err);
+            }
+            if (ok) {
+                dgraphs_.emplace(key, std::move(gr));
+            } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran
+                (void) cudaGetLastError();
+                dgraphs_.clear();
+                dnocapture_.insert(key);
+                pass(false);
+            } else {
+                throw std::runtime_error(err);
+            }
+        }
     } catch (const std::exception& x) {
         return {model::Status::Error, std::string("nemotronh: the drafter: ") + x.what()};
     }

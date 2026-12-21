@@ -9,7 +9,7 @@
 // without one or without the arguments.
 // BASALT_NEMOTRONH_DRAFT=N: the pack's drafter is loaded, and N tokens after the prompt come once a row a window and
 // once from windows of drafts (the drafts whose chances' product stays above each of a few floors): the same tokens,
-// and each run's speed and kept drafts.
+// and each run's speed and kept drafts. BASALT_NEMOTRONH_DRAFT_ROWS=R: windows of at most R rows.
 #include "models/nemotronh/adapter.hpp"
 
 #include <cuda_runtime.h>
@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     if (const char* dir = std::getenv("BASALT_NEMOTRONH_DUMP")) req.diag_dump = dir;   // the stream before each layer
     const int draft_tokens = std::getenv("BASALT_NEMOTRONH_DRAFT") ? std::atoi(std::getenv("BASALT_NEMOTRONH_DRAFT")) : 0;
     req.draft = draft_tokens > 0;
+    if (const char* rows = std::getenv("BASALT_NEMOTRONH_DRAFT_ROWS")) req.spec = std::atoi(rows);   // a window's rows at most
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
         std::fprintf(stderr, "start: %s\n", e.message.c_str());
