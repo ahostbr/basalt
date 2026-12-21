@@ -30,8 +30,13 @@ public:
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemotronhModel>(); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "nemotronh"}; }
     // The template asks for the Qwen call: <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n
-    // </tool_call>.
-    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    // </tool_call>\n. The newline after the close is the call's own: left to the grammar's space between calls, it
+    // would open another call.
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm form = program::qwen_tool_form();
+        form.call_close += "\n";
+        return form;
+    }
     PreTokenizer pretokenizer() const override { return {"nemotronh", pretok_nemotronh, true}; }
     // one card: no peer, no split
     program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
