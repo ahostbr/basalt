@@ -14,6 +14,7 @@ namespace basalt::models::nemotronh {
 constexpr int kRows = 16;        ///< rows of a decode window
 constexpr int kMaxSlots = 16;    ///< routed experts a token at most
 constexpr int kMaxTaps = 8;      ///< the convolution's taps at most
+constexpr int kMaxDraftTaps = 8; ///< the layers a drafter reads at most
 
 /// out[r] = bf16 table[tokens[r]] widened.
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);

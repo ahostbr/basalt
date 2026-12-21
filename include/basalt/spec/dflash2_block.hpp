@@ -45,6 +45,7 @@ struct Shape {
     int conv_group = 0;        ///< channels per convolution group (0: no convolutions, the DFlash layer)
     int64_t ld_dyn = 0;        ///< floats between rows of the convolutions' kernel projections (4 H / conv_group)
     int window = 0;            ///< the attention's window
+    bool causal = false;       ///< a block's row reads the block's rows up to itself (else every row of it)
     float eps = 1e-6f;
     kernels::RopeSpec rope;    ///< plain positions over the whole head
     int groups() const { return conv_group > 0 ? H / conv_group : 0; }
@@ -131,6 +132,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].cap = g.cap;
             gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
             gs[k].pos_dev = g.pos_dev;
+            gs[k].causal = sh.causal;
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, b.bao, s, true);

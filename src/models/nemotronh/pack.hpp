@@ -21,6 +21,16 @@ struct Block {
     int index = 0;
 };
 
+/// The pack's DFlash 2 block drafter (meta.gguf_kv nemotronh.dflash.*, its dflash.* tensors); layers 0: none.
+struct DraftGeometry {
+    int layers = 0, block = 0, mask_id = 0;
+    std::vector<int> targets;   ///< the model's layers whose outputs it reads, rising
+    int conv_group = 0, rank = 0, top_k = 0, window = 0;
+    int n_head = 0, n_kv = 0, head_dim = 0, n_ff = 0;
+    float rope_base = 0.f, eps = 1e-5f;
+    bool causal = false;
+};
+
 struct Geometry {
     std::string pattern;
     std::vector<Block> blocks;
@@ -31,6 +41,7 @@ struct Geometry {
     MambaShape mamba;
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_ff_shared = 0;
     float routed_scale = 1.f;
+    DraftGeometry draft;
 
     int count(Kind k) const {
         int n = 0;

@@ -7,6 +7,9 @@
 // reference's --logits-out (fp32 [rows][vocab]; its last row is compared). On a pack of random weights the reference
 // runs with --engine-act: a float activation there picks other tokens than its q8_1 codes. Needs a GPU; exits 77
 // without one or without the arguments.
+// BASALT_NEMOTRONH_DRAFT=N: the pack's drafter is loaded, and N tokens after the prompt come once a row a window and
+// once from windows of drafts (the drafts whose chances' product stays above each of a few floors): the same tokens,
+// and each run's speed and kept drafts.
 #include "models/nemotronh/adapter.hpp"
 
 #include <cuda_runtime.h>
@@ -65,6 +68,8 @@ int main(int argc, char** argv) {
     if (const char* ctx = std::getenv("BASALT_NEMOTRONH_CONTEXT")) req.max_context = std::atoll(ctx);
     req.sessions = 1;
     if (const char* dir = std::getenv("BASALT_NEMOTRONH_DUMP")) req.diag_dump = dir;   // the stream before each layer
+    const int draft_tokens = std::getenv("BASALT_NEMOTRONH_DRAFT") ? std::atoi(std::getenv("BASALT_NEMOTRONH_DRAFT")) : 0;
+    req.draft = draft_tokens > 0;
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
         std::fprintf(stderr, "start: %s\n", e.message.c_str());
@@ -190,6 +195,61 @@ int main(int argc, char** argv) {
         window(rows, 4, n, nullptr, nullptr, picks);
         check(picks[0] == want[1] && picks[1] == want[2], "a four-row window's first two rows pick as the reference");
         check(same(greedy(want[2], n + 2, 2), 3), "two of its rows kept: the next two tokens as the reference");
+    }
+    if (draft_tokens > 0) {
+        const int W = s.max_window();
+        check(W > 1, "the pack's drafter is loaded: windows of " + std::to_string(W) + " rows");
+        using clock = std::chrono::steady_clock;
+        const auto secs = [](clock::time_point a) { return std::chrono::duration<double>(clock::now() - a).count(); };
+        int32_t t0 = -1;
+        window(prompt.data(), n, 0, &t0, nullptr, nullptr);
+        auto at = clock::now();
+        std::vector<int32_t> plain = greedy(t0, n, draft_tokens);
+        const double plain_s = secs(at);
+        std::printf("     %d tokens a row a window (the drafter's context kept): %.1f tok/s\n", draft_tokens, draft_tokens / plain_s);
+        for (const float floor : {0.0f, 0.1f, 0.25f, 0.5f, 0.75f}) {
+            window(prompt.data(), n, 0, &t0, nullptr, nullptr);
+            std::vector<int32_t> out;
+            int32_t tok = t0;
+            int64_t pos = n;
+            int windows = 0, offered = 0, tried = 0, kept = 0, by_row[16] = {}, row_n[16] = {};
+            double draft_s = 0.0;
+            at = clock::now();
+            while ((int) out.size() < draft_tokens) {
+                int32_t d_ids[16], rows[16], toks[16];
+                float d_conf[16];
+                int nd = 0;
+                const auto d0 = clock::now();
+                const model::Result b = s.draft_begin(tok, pos, W - 1);
+                const model::Result e = b.ok() ? s.draft_end(d_ids, d_conf, W - 1, nd, {}) : b;
+                draft_s += secs(d0);
+                if (!e.ok()) {
+                    check(false, "the drafter: " + e.message);
+                    break;
+                }
+                int use = 0;
+                for (float p = 1.0f; use < nd; ++use)
+                    if ((p *= d_conf[use]) < floor) break;
+                toks[0] = tok;
+                std::copy(d_ids, d_ids + use, toks + 1);
+                window(toks, use + 1, pos, nullptr, nullptr, rows);
+                int a = 0;
+                while (a < use && rows[a] == toks[a + 1]) ++a;
+                for (int i = 0; i < use; ++i) ++row_n[i], by_row[i] += i < a;
+                out.insert(out.end(), rows, rows + a + 1);
+                tok = rows[a], pos += a + 1;
+                ++windows, offered += nd, tried += use, kept += a;
+            }
+            const double run_s = secs(at);
+            out.resize(std::min(out.size(), plain.size()));
+            const bool equal = out.size() == plain.size() && std::equal(out.begin(), out.end(), plain.begin());
+            std::string rowsum;
+            for (int i = 0; i < W - 1 && row_n[i]; ++i) rowsum += " " + std::to_string(by_row[i]) + "/" + std::to_string(row_n[i]);
+            std::printf("     floor %.2f: %.1f tok/s, %d windows, %d drafts offered, %d verified, %d kept (by row:%s), drafter %.2f ms a "
+                        "block\n", floor, draft_tokens / run_s, windows, offered, tried, kept, rowsum.c_str(),
+                        1e3 * draft_s / std::max(1, windows));
+            check(equal, "drafted windows at floor " + std::to_string(floor) + ": the same tokens as a row a window");
+        }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

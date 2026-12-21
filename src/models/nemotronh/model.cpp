@@ -114,6 +114,43 @@ const uint16_t* NemotronhModel::bf16(const std::string& name, int64_t rows, int6
     return static_cast<const uint16_t*>(p);
 }
 
+bool NemotronhModel::load_drafter(core::LoadPlan& reads, int file, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const DraftGeometry& d = g.draft;
+    auto w = std::make_unique<DraftWeights>();
+    const uint64_t before = weight_bytes_;
+    const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.head_dim, kd = (int64_t) d.n_kv * d.head_dim, dyn = 4 * E / d.conv_group;
+    w->fc.assign(d.targets.size(), Mx8{});
+    for (size_t j = 0; j < d.targets.size(); ++j)
+        if (!mx8("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], err)) return false;
+    if (!(w->hidden_norm = small("dflash.hidden_norm", (uint64_t) E, reads, file, err)) ||
+        !(w->norm = small("dflash.norm", (uint64_t) E, reads, file, err)) ||
+        !mx8("dflash.selector.hidden", d.rank, E, reads, file, w->sel_h, err) ||
+        !(w->pred = bf16("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
+        !(w->succ = bf16("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
+        return false;
+    w->layers.assign((size_t) d.layers, DraftLayer{});
+    for (int l = 0; l < d.layers; ++l) {
+        DraftLayer& L = w->layers[(size_t) l];
+        const std::string b = "dflash.blk." + std::to_string(l) + ".";
+        auto S = [&](const char* n, uint64_t f) { return small(b + n, f, reads, file, err); };
+        if (!mx8(b + "attn_q", qd, E, reads, file, L.q, err) || !mx8(b + "attn_k", kd, E, reads, file, L.k, err) ||
+            !mx8(b + "attn_v", kd, E, reads, file, L.v, err) || !mx8(b + "attn_output", E, qd, reads, file, L.o, err) ||
+            !mx8(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mx8(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
+            !mx8(b + "ffn_down", E, d.n_ff, reads, file, L.down, err) ||
+            !mx8(b + "attn_conv.weight", dyn, E, reads, file, L.conv_a, err) ||
+            !mx8(b + "ffn_conv.weight", dyn, E, reads, file, L.conv_f, err) || !(L.attn_norm = S("attn_norm", (uint64_t) E)) ||
+            !(L.ffn_norm = S("ffn_norm", (uint64_t) E)) || !(L.q_norm = S("attn_q_norm", (uint64_t) d.head_dim)) ||
+            !(L.k_norm = S("attn_k_norm", (uint64_t) d.head_dim)) || !(L.base_a = S("attn_conv.base", (uint64_t) 4 * E)) ||
+            !(L.base_f = S("ffn_conv.base", (uint64_t) 4 * E)))
+            return false;
+    }
+    basalt::log::info("basalt nemotronh", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card", d.layers, d.block,
+                      (double) (weight_bytes_ - before) / (double) kGiB);
+    draft_ = std::move(w);
+    return true;
+}
+
 model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                    std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "nemotronh: no model path"};
@@ -197,6 +234,11 @@ model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan
         }
     }
 
+    if (req.draft && g.draft.layers > 0) {
+        if (!load_drafter(reads, file, err)) return fail(err);
+        window_rows_ = std::clamp(req.spec >= 2 ? req.spec : g.draft.block, 1, g.draft.block);
+    }
+
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 64 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 64 .. " + std::to_string(g.context_length));
@@ -205,7 +247,7 @@ model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kNemotronhReserve.mib, 0);
     program::log_vram_reserve("basalt nemotronh", reserve);
-    const uint64_t need = session_bytes(g, want) + kModuleRoom;
+    const uint64_t need = session_bytes(g, want, has_drafter()) + kModuleRoom;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error,
                 core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
@@ -214,7 +256,7 @@ model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan
     basalt::log::info("basalt nemotronh", "weights: %.2f GiB dense, %.2f GiB of routed experts (NVFP4, all on the card); context "
                       "%lld, fp16 KV, a session %.0f MiB",
                       (double) weight_bytes_ / (double) kGiB, (double) expert_bytes_ / (double) kGiB, (long long) ctx_,
-                      (double) session_bytes(g, want) / 1048576.0);
+                      (double) session_bytes(g, want, has_drafter()) / 1048576.0);
     return {};
 }
 

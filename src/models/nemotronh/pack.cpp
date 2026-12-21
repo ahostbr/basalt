@@ -87,6 +87,42 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Nemotron-H geometry this engine does not run";
         return false;
     }
+    if (kv->get("nemotronh.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_nemotronh.py --drafter)
+        DraftGeometry& d = g.draft;
+        d.layers = (int) num("dflash.block_count");
+        d.block = (int) num("dflash.block_size");
+        d.mask_id = (int) num("dflash.mask_token_id");
+        if (const Json* j = k("dflash.target_layers"); j && j->is_array())
+            for (const Json& t : j->items) d.targets.push_back((int) t.num());
+        const int conv_kernel = (int) num("dflash.conv_kernel");
+        d.conv_group = (int) num("dflash.conv_group");
+        d.rank = (int) num("dflash.selector_rank");
+        d.top_k = (int) num("dflash.selector_top_k");
+        d.window = (int) num("dflash.sliding_window");
+        d.causal = num("dflash.causal") != 0.0;
+        d.n_head = (int) num("dflash.attention.head_count");
+        d.n_kv = (int) num("dflash.attention.head_count_kv");
+        d.head_dim = (int) num("dflash.attention.key_length");
+        d.n_ff = (int) num("dflash.feed_forward_length");
+        d.rope_base = (float) num("dflash.rope.freq_base");
+        d.eps = (float) num("dflash.attention.layer_norm_rms_epsilon");
+        if (!missing.empty()) {
+            err = path + ": meta.gguf_kv lacks " + missing;
+            return false;
+        }
+        bool targets_ok = !d.targets.empty() && (int) d.targets.size() <= kMaxDraftTaps;
+        for (size_t j = 0; targets_ok && j < d.targets.size(); ++j)
+            targets_ok = d.targets[j] >= (j ? d.targets[j - 1] + 1 : 0) && d.targets[j] + 1 < (int) g.blocks.size();
+        if (d.layers < 1 || d.layers > 16 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
+            conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || (4 * g.n_embd / d.conv_group) % 16 ||
+            d.head_dim != kAttnHeadDim || d.n_kv < 1 || d.n_head % d.n_kv || d.n_head / d.n_kv > kAttnMaxGroup || d.n_ff < 128 ||
+            d.n_ff % 128 || d.rank < 16 || d.rank % 16 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f ||
+            d.eps <= 0.f) {
+            err = path + ": a drafter this engine does not run (rising target layers before the last, heads of 128, two-tap "
+                  "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+            return false;
+        }
+    }
     const core::ModelFile::Section* sec = p.file.find("gguf");
     for (const auto& [name, t] : tj->members) {
         TensorRef r;

@@ -5,6 +5,12 @@
 // A window reads the kept Mamba2 states and convolution histories and leaves its own end state beside them, with every
 // row's convolution inputs and scan operands. The next call's position says how many of the window's rows were kept:
 // all of them takes the window's end state, fewer runs the recorded rows again over the kept state.
+//
+// With the pack's DFlash 2 drafter (LoadRequest::draft): every window's rows leave the drafter's context in the session's
+// rings, the residual after each target layer through its block of the feature projection, summed, normed and keyed per
+// drafter layer at the row's position. A draft is one block after the last kept token: the token and mask tokens through
+// the drafter's layers (spec/dflash2_block.hpp), the rows scored by the model's head, the selector's path through each
+// row's candidates. A window verifies drafts as its rows: they change the speed only.
 #include "models/nemotronh/model.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -12,6 +18,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -20,9 +27,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/spec/dflash2_block.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <map>
 #include <set>
@@ -33,6 +42,7 @@ namespace bk = basalt::kernels;
 namespace {
 
 constexpr int kStage = 4;          // staging slots: a window's tokens wait in one until its copy ran
+constexpr int kSlot = 5 * kRows;   // a slot: the tokens, the positions, the positions as [row][3]
 constexpr int kTypeNvfp4 = 40;
 constexpr float kNoCap = 0x1p64f;  // the gateless expert's cap, far above any activation: c tanh(u / c) is u
 
@@ -61,7 +71,7 @@ bk::NativeExpertLayout expert_layout(const Geometry& g) {
 
 // The session's device buffers.
 struct Bufs {
-    int32_t *tok = nullptr, *pos = nullptr, *pick = nullptr;
+    int32_t *tok = nullptr, *pos = nullptr, *pos3 = nullptr, *pick = nullptr;
     float *x = nullptr, *hn = nullptr, *prod = nullptr, *upd = nullptr, *logits = nullptr, *lp = nullptr;
     void* hq = nullptr;
     // Mamba2: the kept states and the window's, the convolution histories, a window's recorded rows
@@ -79,6 +89,108 @@ struct Bufs {
     void *shq = nullptr, *ex_scr = nullptr;
 };
 
+// The drafter's buffers: a window's taps and their commit, a block's pass and its drafts, the session's rings.
+struct DraftBufs {
+    float *acc = nullptr, *tmp = nullptr, *cn = nullptr, *ck = nullptr, *cv = nullptr;   // [kRows][E] thrice, [kRows][kv]
+    void* cq = nullptr;                    // q8_1 rows of a tap, then of the context's normed rows
+    spec::dflash2::Scratch<float> s;       // a block; s.h holds the gate's product
+    float* up = nullptr;                   // [block][ff] the up product
+    void* act = nullptr;                   // q8_1 rows of a product's input [block][max(E, q, ff)]
+    float *hraw = nullptr, *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr, *pairs = nullptr;
+    int32_t *tok = nullptr, *bpos = nullptr, *ids = nullptr;
+    float* conf = nullptr;
+    std::vector<uint16_t*> rk, rv;         // [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
+    int64_t cells = 0;                     // the window and a block past it
+};
+
+template <class Take>
+void lay_draft(const Geometry& g, DraftBufs& d, Take&& take) {
+    auto F = [&](int64_t floats) { return (float*) take((size_t) floats * 4); };
+    auto I = [&](int64_t ints) { return (int32_t*) take((size_t) ints * 4); };
+    const DraftGeometry& dg = g.draft;
+    const int64_t E = g.n_embd, R = kRows, B = dg.block, V = g.n_vocab;
+    const int64_t qd = (int64_t) dg.n_head * dg.head_dim, kd = (int64_t) dg.n_kv * dg.head_dim;
+    d.cells = (int64_t) dg.window + 64;
+    d.acc = F(R * E), d.tmp = F(R * E), d.cn = F(R * E), d.ck = F(R * kd), d.cv = F(R * kd);
+    d.cq = take(bk::native_q8_1_bytes((int) E, (int) R));
+    d.s.x = F(B * E), d.s.xn = F(B * E), d.s.dyn = F(B * 4 * E / dg.conv_group), d.s.bh = F(B * E), d.s.tmp = F(B * E);
+    d.s.bq = F(B * qd), d.s.bqo = F(B * qd), d.s.bao = F(B * qd), d.s.bk = F(B * kd), d.s.bv = F(B * kd);
+    d.s.battn = F((int64_t) bk::gqa_decode_scratch_floats(d.cells, (int) B, dg.n_head, dg.head_dim));
+    d.s.h = F(B * dg.n_ff), d.up = F(B * dg.n_ff);
+    d.act = take(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, dg.n_ff}), (int) B));
+    d.hraw = F(B * V), d.sel = F(B * dg.rank);
+    d.lp = F(B * bk::kLogprobStride), d.lp_scratch = F((int64_t) bk::row_logprobs_scratch_floats((int) B, (int) V));
+    d.pairs = F((int64_t) bk::candidate_path_pair_floats((int) B, dg.top_k));
+    d.tok = I(B), d.bpos = I(B * 3), d.ids = I(B), d.conf = F(B);
+    d.s.bpos = d.bpos;
+    d.rk.assign((size_t) dg.layers, nullptr), d.rv.assign((size_t) dg.layers, nullptr);
+    for (int l = 0; l < dg.layers; ++l) {
+        d.rk[(size_t) l] = (uint16_t*) take((size_t) (d.cells * kd) * 2);
+        d.rv[(size_t) l] = (uint16_t*) take((size_t) (d.cells * kd) * 2);
+    }
+}
+
+spec::dflash2::Shape draft_shape(const Geometry& g) {
+    const DraftGeometry& d = g.draft;
+    spec::dflash2::Shape sh;
+    sh.H = g.n_embd;
+    sh.n_head = d.n_head, sh.n_kv = d.n_kv, sh.head_dim = d.head_dim;
+    sh.conv_group = d.conv_group;
+    sh.ld_dyn = 4 * (int64_t) g.n_embd / d.conv_group;
+    sh.window = d.window;
+    sh.causal = d.causal;
+    sh.eps = d.eps;
+    sh.rope = spec::dflash2::block_rope(d.head_dim, d.rope_base);
+    return sh;
+}
+
+// The drafter's products (spec/dflash2_block.hpp's Ops): MXFP8 rows against the q8_1 codes of their inputs, as the model's.
+struct DraftOps {
+    const DraftWeights& w;
+    const DraftGeometry& d;
+    int E;
+    float *xn, *up;
+    void* abuf;
+    void* s;
+
+    using Kind = spec::dflash2::Kind;
+    spec::dflash2::LayerVecs layer(int l) const {
+        const DraftLayer& L = w.layers[(size_t) l];
+        return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+    }
+    int ff() const { return d.n_ff; }
+    static void mul(const Mx8& m, const void* a, float* y, int R, void* s) {
+        bk::native_mxfp8_mmvq(m.w, a, y, (int) m.K, (int) m.rows, R, s);
+    }
+    const void* norm(Kind, int, float* x, const float* nw, int R) {
+        residual_norm(x, nullptr, nullptr, nullptr, 0, nw, d.eps, R, E, xn, abuf, s);
+        return abuf;
+    }
+    // the MLP's activation is the gate's and the up's products themselves (swiglu leaves them)
+    const void* act(Kind k, int, const float* x, int cols, int R) {
+        if (k == Kind::Down) bk::native_swiglu_quantize_q8_1(x, up, abuf, cols, R, s);
+        else bk::native_quantize_q8_1(x, abuf, cols, R, s);
+        return abuf;
+    }
+    void prod(Kind k, int l, const void* a, float* y, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        mul(k == Kind::ConvA ? L.conv_a : k == Kind::ConvF ? L.conv_f : k == Kind::O ? L.o : L.down, a, y, R, s);
+    }
+    void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        mul(L.q, a, q, R, s);
+        kv(l, a, k, v, R);
+    }
+    void swiglu(int l, const float*, const void* a, float* h, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        bk::native_mxfp8_mmvq_pair(L.gate.w, L.up.w, a, h, up, E, d.n_ff, R, s);
+    }
+    void kv(int l, const void* a, float* k, float* v, int n) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        bk::native_mxfp8_mmvq_pair(L.k.w, L.v.w, a, k, v, E, (int) L.k.rows, n, s);
+    }
+};
+
 // Every buffer through `take` (bytes -> device memory), in one order for the count and for the session.
 template <class Take>
 void lay(const Geometry& g, int64_t ctx, Bufs& b, Take&& take) {
@@ -92,7 +204,7 @@ void lay(const Geometry& g, int64_t ctx, Bufs& b, Take&& take) {
     if (n_mamba) ld = std::max(ld, pad16(ms.proj()));
     if (n_attn) ld = std::max(ld, pad16(qd + 2 * kd));
     if (n_moe) ld = std::max<int64_t>(ld, g.n_ff_shared);
-    b.tok = I(R), b.pos = I(R), b.pick = I(48);
+    b.tok = I(R), b.pos = I(R), b.pos3 = I(R * 3), b.pick = I(48);
     b.x = F(R * E), b.hn = F(R * E), b.prod = F(R * ld), b.upd = F(R * E);
     b.hq = take(bk::native_q8_1_bytes((int) E, (int) R));
     b.logits = F(R * V);
@@ -134,6 +246,7 @@ public:
         if (stream_) cudaStreamSynchronize(stream_);
         for (void* p : bufs_) cudaFree(p);
         if (io_h_) cudaFreeHost(io_h_);
+        if (draft_h_) cudaFreeHost(draft_h_);
         for (cudaEvent_t e : stage_ev_)
             if (e) cudaEventDestroy(e);
         if (stream_) cudaStreamDestroy(stream_);
@@ -147,7 +260,10 @@ public:
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result copy_logits(int row, float* out) override;
-    int max_window() const override { return 1; }
+    int max_window() const override { return m_.window_rows(); }
+    bool copy_drafts() const override { return max_window() > 1; }
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     std::string info_words() const override { return "kv=fp16"; }
 
 private:
@@ -169,8 +285,14 @@ private:
     std::vector<void*> bufs_;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
-    int32_t* io_h_ = nullptr;     // pinned: kStage slots of [tokens kRows | positions kRows], then the picks
+    int32_t* io_h_ = nullptr;     // pinned: kStage slots of [tokens kRows | positions kRows | positions [kRows][3]], then the picks
     int32_t* pick_h_ = nullptr;
+    // the drafter: its buffers, the positions its rings hold (from .. end), its last block's drafts
+    DraftBufs db_;
+    spec::dflash2::Shape dshape_;
+    int32_t* draft_h_ = nullptr;  // pinned: a block's tokens [kRows], its positions [kRows][3], the drafts [kRows], their chances
+    int64_t ring_from_ = 0, ring_end_ = 0;
+    int pending_ = 0;
     int stage_next_ = 0;
     // the last window: where it began, its rows (0: settled), whether its scan wrote the kept states themselves
     int64_t win_pos_ = 0;
@@ -199,6 +321,10 @@ bool Session::init(std::string& err) {
         }
     bool ok = true;
     lay(g_, m_.context(), b_, [&](size_t bytes) { return core::device_take(bufs_, bytes, ok); });
+    if (m_.has_drafter()) {
+        lay_draft(g_, db_, [&](size_t bytes) { return core::device_take(bufs_, bytes, ok); });
+        dshape_ = draft_shape(g_);
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
@@ -206,12 +332,19 @@ bool Session::init(std::string& err) {
     }
     if (g_.count(Kind::Moe)) L_ = expert_layout(g_);
     void* h = nullptr;
-    if (cudaHostAlloc(&h, ((size_t) kStage * 2 * kRows + 32) * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, ((size_t) kStage * kSlot + 32) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    pick_h_ = io_h_ + (size_t) kStage * kSlot;
+    if (m_.has_drafter()) {
+        if (cudaHostAlloc(&h, (size_t) 6 * kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot pin the drafter's staging";
+            return false;
+        }
+        draft_h_ = (int32_t*) h;
+    }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
         return core::device_take(bufs_, bytes, k);
@@ -275,10 +408,12 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0) {
     const int s = stage_next_;
     stage_next_ = (s + 1) % kStage;
     cudaEventSynchronize(stage_ev_[s]);   // the slot's last copy ran
-    int32_t* h = io_h_ + (size_t) s * 2 * kRows;
-    for (int r = 0; r < rows; ++r) h[r] = tokens[r], h[kRows + r] = (int32_t) (pos0 + r);
+    int32_t* h = io_h_ + (size_t) s * kSlot;
+    int32_t* h3 = h + 2 * kRows;
+    for (int r = 0; r < rows; ++r) h[r] = tokens[r], h[kRows + r] = h3[r * 3] = h3[r * 3 + 1] = h3[r * 3 + 2] = (int32_t) (pos0 + r);
     cudaMemcpyAsync(b_.tok, h, (size_t) rows * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(b_.pos, h + kRows, (size_t) rows * 4, cudaMemcpyHostToDevice, stream_);
+    if (m_.has_drafter()) cudaMemcpyAsync(b_.pos3, h3, (size_t) rows * 12, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[s], stream_);
 }
 
@@ -323,6 +458,9 @@ void Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head) {
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
+    // the rings hold the window's rows: a new conversation or a jump leaves only these
+    if (pos0 == 0 || pos0 > ring_end_ || pos0 < ring_from_) ring_from_ = pos0;
+    ring_end_ = pos0 + rows;
 }
 
 // The layers and the head over the staged rows. Nothing here depends on pos0 but the diagnostic dump's file names: the
@@ -338,9 +476,19 @@ void Session::body(int rows, int64_t pos0, int head, int64_t keys) {
     embed_rows(m_.embedding(), b_.tok, rows, E, b_.x, st);
     // a mixer's update waits for the next layer's norm, which adds it in the same launch
     const float *upd = nullptr, *e = nullptr, *ew = nullptr;
+    const DraftGeometry& dg = g_.draft;
+    const bool drafts = m_.has_drafter();
+    size_t tap = 0;
     for (const LayerWeights& w : m_.layers()) {
+        const int li = (int) (&w - m_.layers().data());
         residual_norm(b_.x, upd, e, ew, k, w.norm, g_.eps, rows, E, b_.hn, b_.hq, st);
-        dump_rows(m_.diag_dump(), b_.x, (size_t) rows * E, (int) (&w - m_.layers().data()), pos0, stream_);
+        dump_rows(m_.diag_dump(), b_.x, (size_t) rows * E, li, pos0, stream_);
+        if (drafts && tap < dg.targets.size() && dg.targets[tap] + 1 == li) {   // the stream after a target layer
+            bk::native_quantize_q8_1(b_.x, db_.cq, E, rows, st);
+            bk::native_mxfp8_mmvq(m_.drafter().fc[tap].w, db_.cq, tap ? db_.tmp : db_.acc, E, E, rows, st);
+            if (tap) bk::add_scaled(db_.acc, db_.tmp, nullptr, (int64_t) rows * E, st);
+            ++tap;
+        }
         upd = b_.upd, e = nullptr, ew = nullptr;
         const size_t l = (size_t) w.b.index;
         const int ld = (int) w.in.rows;
@@ -385,6 +533,68 @@ void Session::body(int rows, int64_t pos0, int head, int64_t keys) {
     if (head > 0)
         bk::native_mxfp8_mmvq(m_.head().w, (const uint8_t*) b_.hq + (size_t) (rows - head) * bk::native_q8_1_bytes(E, 1), b_.logits,
                               E, g_.n_vocab, head, st);
+    if (drafts) {   // the rows' context into the rings at their positions (device data, as the window's)
+        const DraftWeights& dw = m_.drafter();
+        residual_norm(db_.acc, nullptr, nullptr, nullptr, 0, dw.hidden_norm, dg.eps, rows, E, db_.cn, db_.cq, st);
+        DraftOps ops{dw, dg, E, nullptr, nullptr, nullptr, st};
+        spec::dflash2::context_layers(ops, dg.layers, dshape_, db_.cq, db_.ck, db_.cv, b_.pos3, rows, db_.rk.data(), db_.rv.data(),
+                                      pos0, db_.cells, stream_, b_.pos3);
+    }
+}
+
+// One block after `anchor`, the token at `pos`: the drafts a window of the session's rows can verify.
+model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    pending_ = 0;
+    if (!m_.has_drafter()) return {model::Status::NotImplemented, "nemotronh: no drafter"};
+    const DraftGeometry& dg = g_.draft;
+    const DraftWeights& dw = m_.drafter();
+    const int E = g_.n_embd;
+    const int nd = (int) std::min<int64_t>({(int64_t) n, (int64_t) max_window() - 1, (int64_t) dg.block - 1, m_.context() - pos - 1});
+    if (stale_ || nd < 1 || pos < 1 || pos - 1 < ring_from_ || pos > ring_end_) return {};
+    // a causal block's row reads the rows before it: the drafts' rows alone give them as the whole block does
+    const int R = dg.causal ? nd + 1 : dg.block;
+    if (m_.context() - pos < R) return {};
+    int32_t* h = draft_h_;
+    h[0] = anchor;
+    for (int t = 1; t < R; ++t) h[t] = dg.mask_id;
+    for (int t = 0; t < R; ++t) h[kRows + t * 3] = h[kRows + t * 3 + 1] = h[kRows + t * 3 + 2] = (int32_t) (pos + t);
+    void* const st = stream_;
+    try {
+        cudaMemcpyAsync(db_.tok, h, (size_t) R * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(db_.bpos, h + kRows, (size_t) R * 12, cudaMemcpyHostToDevice, stream_);
+        const bk::PdlScope pdl(true, true);
+        embed_rows(m_.embedding(), db_.tok, R, E, db_.s.x, st);
+        DraftOps ops{dw, dg, E, db_.s.xn, db_.up, db_.act, st};
+        const spec::dflash2::Seg seg{db_.rk.data(), db_.rv.data(), pos, R, db_.cells, ring_from_, nullptr};
+        const int r0[2] = {0, R};
+        spec::dflash2::block_layers(ops, dg.layers, dshape_, db_.s, &seg, 1, r0, R, db_.cells, stream_);
+        // the drafts' rows: normed, the model's head, the selector's projection, the path through each row's candidates
+        residual_norm(db_.s.x + E, nullptr, nullptr, nullptr, 0, dw.norm, dg.eps, nd, E, db_.s.xn, db_.act, st);
+        bk::native_mxfp8_mmvq(m_.head().w, db_.act, db_.hraw, E, g_.n_vocab, nd, st);
+        bk::native_mxfp8_mmvq(dw.sel_h.w, db_.act, db_.sel, E, dg.rank, nd, st);
+        bk::row_logprobs(db_.hraw, nd, g_.n_vocab, db_.tok + 1, dg.top_k, db_.lp, db_.lp_scratch, st);
+        bk::candidate_path(db_.lp, bk::kLogprobStride, dg.top_k, db_.sel, dw.pred, dw.succ, dg.rank, db_.tok, nd, db_.ids, db_.conf,
+                           bk::CandidateDraw{}, st, nullptr, nullptr, db_.pairs);
+    } catch (const std::exception& x) {
+        return {model::Status::Error, std::string("nemotronh: the drafter: ") + x.what()};
+    }
+    cudaMemcpyAsync(h + 4 * kRows, db_.ids, (size_t) nd * 4, cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(h + 5 * kRows, db_.conf, (size_t) nd * 4, cudaMemcpyDeviceToHost, stream_);
+    pending_ = nd;
+    return {};
+}
+
+model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    n = 0;
+    if (!m_.has_drafter()) return {model::Status::NotImplemented, "nemotronh: no drafter"};
+    if (pending_ == 0) return {};
+    const int got = pending_;
+    pending_ = 0;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "nemotronh: the drafter failed"};
+    n = std::min(got, max_n);
+    std::copy(draft_h_ + 4 * kRows, draft_h_ + 4 * kRows + n, ids);
+    std::memcpy(conf, draft_h_ + 5 * kRows, (size_t) n * 4);
+    return {};
 }
 
 bool Session::run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
@@ -519,13 +729,16 @@ model::Result Session::copy_logits(int row, float* out) {
 
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context) {
+uint64_t session_bytes(const Geometry& g, int64_t context, bool drafter) {
     Bufs b;
+    DraftBufs d;
     uint64_t total = 0;
-    lay(g, context, b, [&](size_t bytes) {
+    const auto count = [&](size_t bytes) {
         total += std::max<size_t>(bytes, 16);
         return (void*) nullptr;
-    });
+    };
+    lay(g, context, b, count);
+    if (drafter && g.draft.layers > 0) lay_draft(g, d, count);
     return total;
 }
 
