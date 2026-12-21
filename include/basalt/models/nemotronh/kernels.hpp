@@ -64,6 +64,24 @@ void mamba_scan(const float* conv, const float* dtd, const float* d, const float
 void mamba_gate_norm(const float* y, const float* gate, int64_t ld, const float* w, float eps, int rows, const MambaShape& s,
                      float* out, void* out_q, void* stream);
 
+// ---- a prompt chunk's products on the BF16 tensor cores -------------------------------------------------------------------
+
+/// out[r] = row ids[r] of x (null: row r; rows `ld` floats apart) rounded to BF16 (nearest even).
+void rows_to_bf16(const float* x, int64_t ld, const int32_t* ids, int64_t rows, int width, uint16_t* out, void* stream);
+/// An MXFP8 matrix [rows][K] (block_mxfp8 rows, K a multiple of 128) as BF16 [rows][K]: every value exactly.
+void mx8_to_bf16(const uint8_t* w, int64_t rows, int K, uint16_t* out, void* stream);
+/// n NVFP4 matrices [rows][cols] (rows of 36-byte blocks of 64 values; matrix j at blobs[e0 + j] + off, blobs a device
+/// table) as BF16 [n][rows][cols] without a matrix scale: each code times its block's UE4M3 scale, exactly.
+void nvfp4_to_bf16(const unsigned long long* blobs, int e0, int n, size_t off, int rows, int cols, uint16_t* out, void* stream);
+/// out[r] = relu(u[r])^2 rounded to BF16, rows of `width`. With `exp`: row r is (relu(u s_up))^2 s_down with the FP32
+/// scales {., s_up, s_down, .} at blobs[exp[r]] + tail_off (a routed expert's tail).
+void relu2_bf16(const float* u, int64_t rows, int width, const int32_t* exp, const unsigned long long* blobs, size_t tail_off,
+                uint16_t* out, void* stream);
+/// at[dst[i]] = i for i < n: where each (row, slot) pair stands among the pairs sorted by expert.
+void pair_entries(const int32_t* dst, int64_t n, int32_t* at, void* stream);
+/// upd[r] += sum_j rw[r k + j] e[at[r k + j]] for j < k in order (k at most kMaxSlots), rows of `width`.
+void expert_add(float* upd, const float* e, const int32_t* at, const float* rw, int rows, int k, int width, void* stream);
+
 // ---- attention ------------------------------------------------------------------------------------------------------------
 
 /// A row's fused q|k|v product (rows `ld` apart: n_head * hd, then n_kv * hd twice): q to q_out [rows][n_head * hd], k

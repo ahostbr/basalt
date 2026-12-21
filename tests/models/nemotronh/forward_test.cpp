@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
     const int draft_tokens = std::getenv("BASALT_NEMOTRONH_DRAFT") ? std::atoi(std::getenv("BASALT_NEMOTRONH_DRAFT")) : 0;
     req.draft = draft_tokens > 0;
     if (const char* rows = std::getenv("BASALT_NEMOTRONH_DRAFT_ROWS")) req.spec = std::atoi(rows);   // a window's rows at most
+    if (const char* rows = std::getenv("BASALT_NEMOTRONH_PROMPT_ROWS")) req.diag_rows = std::atoi(rows);   // a prompt read's rows
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
         std::fprintf(stderr, "start: %s\n", e.message.c_str());
@@ -135,13 +136,14 @@ int main(int argc, char** argv) {
         std::printf("     timed ids: %s\n", tids.c_str());
     }
 
+    std::vector<float> ref;   // the reference's last row, when given
     if (argc > 4) {
         std::ifstream f(argv[4], std::ios::binary | std::ios::ate);
         const std::streamoff size = f ? (std::streamoff) f.tellg() : 0;
-        std::vector<float> ref((size_t) nv);
         if (size < (std::streamoff) (nv * 4)) {
             check(false, std::string("reading ") + argv[4]);
         } else {
+            ref.resize((size_t) nv);
             f.seekg(size - (std::streamoff) (nv * 4));
             f.read((char*) ref.data(), (std::streamsize) (nv * 4));
             double worst = 0.0, scale = 0.0;
@@ -177,14 +179,36 @@ int main(int argc, char** argv) {
     {
         model::PrefillRequest p;
         p.tokens = prompt.data(), p.n_tokens = n - 1, p.pos = 0, p.total_tokens = n - 1;
+        const auto q0 = std::chrono::steady_clock::now();
         const model::Result e = s.prefill_chunk(p);
+        const double qs = std::chrono::duration<double>(std::chrono::steady_clock::now() - q0).count();
+        std::printf("     the prompt's first %d rows as a prompt in %.3f s: %.0f tok/s\n", n - 1, qs, (n - 1) / qs);
         check(e.ok(), "the prompt's first rows as a prompt" + (e.ok() ? std::string() : ": " + e.message));
         int32_t n4 = -1;
         std::vector<float> after;
         window(&prompt[(size_t) n - 1], 1, n - 1, &n4, &after, nullptr);
-        check(n4 == next && std::memcmp(first.data(), after.data(), first.size() * sizeof(float)) == 0,
-              "its last row after them: the same logits bits");
-        check(same(greedy(n4, n, 3), 1), "and the same three tokens after it");
+        // a chunk's products read bf16 rows where a window's read q8_1 codes: the same pick, and the logits nearer the
+        // reference's than the 7.5 % a window's are held to
+        const bool bits = std::memcmp(first.data(), after.data(), first.size() * sizeof(float)) == 0;
+        float gap = 0.f, top = 0.f;
+        for (size_t i = 0; i < first.size(); ++i)
+            gap = std::fmax(gap, std::fabs(first[i] - after[i])), top = std::fmax(top, std::fabs(first[i]));
+        std::printf("     its last row's logits: %.4f of %.2f from the windows'\n", gap, top);
+        float from_ref = 0.f, ref_top = 0.f;
+        for (size_t i = 0; i < ref.size(); ++i)
+            from_ref = std::fmax(from_ref, std::fabs(after[i] - ref[i])), ref_top = std::fmax(ref_top, std::fabs(ref[i]));
+        if (!ref.empty()) std::printf("     and %.4f from the reference's\n", from_ref);
+        check(n4 == next && (bits || ref.empty() || from_ref <= 0.075f * ref_top),
+              bits ? "its last row after them: the same logits bits"
+                   : "its last row after them: the same pick, the logits within 7.5 % of the reference's largest");
+        const std::vector<int32_t> tail = greedy(n4, n, (int) run.size());
+        int kept = 0;
+        while (kept < (int) run.size() && tail[(size_t) kept] == run[(size_t) kept]) ++kept;
+        std::printf("     %d of %d tokens after it as after the windows\n", kept, (int) run.size());
+        std::string tids;
+        for (int32_t x : tail) tids += (tids.empty() ? "" : ",") + std::to_string(x);
+        std::printf("     ids after the prompt read: %s\n", tids.c_str());
+        check(bits ? kept == (int) run.size() : kept >= 1, bits ? "and the same tokens after it" : "and the same token after it");
     }
 
     // a window of four rows whose first two are kept: the rows after it start from the state those two left

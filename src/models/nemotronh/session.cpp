@@ -11,6 +11,10 @@
 // drafter layer at the row's position. A draft is one block after the last kept token: the token and mask tokens through
 // the drafter's layers (spec/dflash2_block.hpp), the rows scored by the model's head, the selector's path through each
 // row's candidates. A window verifies drafts as its rows: they change the speed only.
+//
+// A long prompt goes in chunks of kPromptRows rows instead: each layer's weights widened to BF16 for the chunk (exact for
+// MXFP8 and NVFP4) and its products on the BF16 tensor cores through cuBLAS, the routed experts each over the rows that
+// chose it. The rows are bf16 there, not a window's q8_1 codes, so a chunk's rows are near a window's, not its bits.
 #include "models/nemotronh/model.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -27,7 +31,10 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/cublas_library.hpp"
 #include "basalt/spec/dflash2_block.hpp"
+
+#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -45,6 +52,12 @@ constexpr int kStage = 4;          // staging slots: a window's tokens wait in o
 constexpr int kSlot = 5 * kRows;   // a slot: the tokens, the positions, the positions as [row][3]
 constexpr int kTypeNvfp4 = 40;
 constexpr float kNoCap = 0x1p64f;  // the gateless expert's cap, far above any activation: c tanh(u / c) is u
+constexpr int kPromptRows = 8192;      // a prompt chunk's rows
+constexpr int kPromptMin = 512;        // a prompt's last rows under this go as windows (a chunk widens every weight)
+constexpr int kPromptAttnRows = 64;    // a chunk's rows one attention launch takes
+constexpr int kPromptRingRows = 256;   // a chunk's rows one launch keys for the drafter
+constexpr int kExpertBatch = 16;       // routed experts widened at a time
+constexpr size_t kBlasWorkspace = 32ull << 20;
 
 int64_t pad16(int64_t n) { return (n + 15) / 16 * 16; }
 
@@ -239,6 +252,65 @@ void lay(const Geometry& g, int64_t ctx, Bufs& b, Take&& take) {
     }
 }
 
+// A prompt chunk's buffers.
+struct PromptBufs {
+    int32_t *tok = nullptr, *pos = nullptr, *pos3 = nullptr;
+    float *x = nullptr, *hn = nullptr, *upd = nullptr;
+    float* prod = nullptr;      // a projection's rows; the routed experts' up products [pairs][ff]
+    uint16_t* hb = nullptr;     // a product's input rows as bf16
+    uint16_t* wd = nullptr;     // a projection widened
+    void* blas_ws = nullptr;
+    float *conv = nullptr, *in = nullptr, *dtd = nullptr, *y = nullptr, *gn = nullptr;
+    float *q = nullptr, *attn_scr = nullptr;
+    // experts: the router's choices, the pairs sorted by expert, their rows
+    float *rlog = nullptr, *rw = nullptr, *e = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr, *stok = nullptr, *sdst = nullptr, *sexp = nullptr, *at = nullptr;
+    void* sort_scr = nullptr;
+    uint16_t *xg = nullptr, *hh = nullptr, *wup = nullptr, *wdn = nullptr;
+    // the drafter's context
+    float *acc = nullptr, *tmp = nullptr, *cn = nullptr, *ck = nullptr, *cv = nullptr;
+};
+
+template <class Take>
+void lay_prompt(const Geometry& g, int64_t ctx, bool drafter, PromptBufs& p, Take&& take) {
+    auto F = [&](int64_t floats) { return (float*) take((size_t) floats * 4); };
+    auto I = [&](int64_t ints) { return (int32_t*) take((size_t) ints * 4); };
+    auto H = [&](int64_t halves) { return (uint16_t*) take((size_t) halves * 2); };
+    const int64_t E = g.n_embd, C = kPromptRows, pairs = C * g.n_used;
+    const MambaShape& ms = g.mamba;
+    const int n_mamba = g.count(Kind::Mamba), n_attn = g.count(Kind::Attn), n_moe = g.count(Kind::Moe);
+    const int64_t qd = (int64_t) g.n_head * g.head_dim, kd = (int64_t) g.n_kv * g.head_dim;
+    int64_t ld = 16, wide = E, wmax = drafter ? E * E : 16;
+    if (n_mamba) ld = std::max(ld, pad16(ms.proj())), wide = std::max<int64_t>(wide, ms.inner()), wmax = std::max({wmax, pad16(ms.proj()) * E, E * ms.inner()});
+    if (n_attn) ld = std::max(ld, pad16(qd + 2 * kd)), wide = std::max(wide, qd), wmax = std::max({wmax, pad16(qd + 2 * kd) * E, E * qd});
+    if (n_moe) ld = std::max<int64_t>(ld, g.n_ff_shared), wide = std::max<int64_t>(wide, g.n_ff_shared), wmax = std::max(wmax, g.n_ff_shared * E);
+    p.tok = I(C), p.pos = I(C), p.pos3 = I(C * 3);
+    p.x = F(C * E), p.hn = F(C * E), p.upd = F(C * E);
+    p.prod = F(std::max(C * ld, n_moe ? pairs * g.n_ff_exp : 0));
+    p.hb = H(C * wide), p.wd = H(wmax);
+    p.blas_ws = take(kBlasWorkspace);
+    if (n_mamba) {
+        p.conv = F(C * ms.xbc()), p.in = F(C * ms.xbc()), p.dtd = F(C * 2 * ms.heads);
+        p.y = F(C * ms.inner()), p.gn = F(C * ms.inner());
+    }
+    if (n_attn) {
+        p.q = F(C * qd);
+        p.attn_scr = F((int64_t) bk::gqa_decode_scratch_floats(ctx, kPromptAttnRows, g.n_head, g.head_dim));
+    }
+    if (n_moe) {
+        p.rlog = F(C * g.n_expert), p.rw = F(pairs), p.ids = I(pairs);
+        p.bounds = I(g.n_expert + 1), p.stok = I(pairs), p.sdst = I(pairs), p.sexp = I(pairs), p.at = I(pairs);
+        p.sort_scr = take(bk::moe_sort_scratch((int) pairs, g.n_expert));
+        p.xg = H(pairs * E), p.hh = H(pairs * g.n_ff_exp), p.e = F(pairs * E);
+        p.wup = H((int64_t) kExpertBatch * g.n_ff_exp * E), p.wdn = H((int64_t) kExpertBatch * g.n_ff_exp * E);
+    }
+    if (drafter) {
+        const int64_t dkd = (int64_t) g.draft.n_kv * g.draft.head_dim;
+        p.acc = F(C * E), p.tmp = F(C * E), p.cn = F(C * E);
+        p.ck = F(kPromptRingRows * dkd), p.cv = F(kPromptRingRows * dkd);
+    }
+}
+
 class Session final : public model::ModelSession {
 public:
     explicit Session(NemotronhModel& m) : m_(m), g_(m.geo()) {}
@@ -247,6 +319,8 @@ public:
         for (void* p : bufs_) cudaFree(p);
         if (io_h_) cudaFreeHost(io_h_);
         if (draft_h_) cudaFreeHost(draft_h_);
+        if (prompt_h_) cudaFreeHost(prompt_h_);
+        if (blas_) cublasDestroy((cublasHandle_t) blas_);
         for (cudaEvent_t e : stage_ev_)
             if (e) cudaEventDestroy(e);
         if (stream_) cudaStreamDestroy(stream_);
@@ -277,6 +351,10 @@ private:
     int64_t keys_of(int64_t last) const;
     bool run(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    bool chunks_ready();
+    void chunk(const int32_t* tokens, int rows, int64_t pos0);
+    void gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y);
+    void dense(const Mx8& m, const uint16_t* x, int rows, float* y);
 
     NemotronhModel& m_;
     const Geometry& g_;
@@ -291,6 +369,11 @@ private:
     DraftBufs db_;
     spec::dflash2::Shape dshape_;
     int32_t* draft_h_ = nullptr;  // pinned: a block's tokens [kRows], its positions [kRows][3], the drafts [kRows], their chances
+    // a prompt chunk: its buffers, its staging (tokens, positions, positions [row][3], the experts' bounds), cuBLAS
+    PromptBufs p_;
+    int32_t* prompt_h_ = nullptr;
+    void* blas_ = nullptr;
+    bool blas_tried_ = false;
     int64_t ring_from_ = 0, ring_end_ = 0;
     int pending_ = 0;
     std::map<uint64_t, core::CapturedGraph> dgraphs_;   // a block's pass by its rows and drafts
@@ -327,6 +410,7 @@ bool Session::init(std::string& err) {
         lay_draft(g_, db_, [&](size_t bytes) { return core::device_take(bufs_, bytes, ok); });
         dshape_ = draft_shape(g_);
     }
+    lay_prompt(g_, m_.context(), m_.has_drafter(), p_, [&](size_t bytes) { return core::device_take(bufs_, bytes, ok); });
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
@@ -334,6 +418,11 @@ bool Session::init(std::string& err) {
     }
     if (g_.count(Kind::Moe)) L_ = expert_layout(g_);
     void* h = nullptr;
+    if (cudaHostAlloc(&h, ((size_t) 5 * kPromptRows + g_.n_expert + 1) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the prompt's staging";
+        return false;
+    }
+    prompt_h_ = (int32_t*) h;
     if (cudaHostAlloc(&h, ((size_t) kStage * kSlot + 32) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
@@ -544,6 +633,152 @@ void Session::body(int rows, int64_t pos0, int head, int64_t keys) {
     }
 }
 
+// cuBLAS for the prompt's chunks, opened at the first one; without it a prompt goes as windows.
+bool Session::chunks_ready() {
+    if (!blas_tried_) {
+        blas_tried_ = true;
+        cublasHandle_t h = nullptr;
+        if (platform::cublas_library().loaded && cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+            cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+            blas_ = h;
+        }
+    }
+    return blas_ != nullptr;
+}
+
+// y [rows][n_out] = x [rows][K] times w [n_out][K], both bf16, summed in fp32.
+void Session::gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y) {
+    const float one = 1.f, zero = 0.f;
+    const cublasStatus_t e = cublasGemmEx((cublasHandle_t) blas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, K, &one, w, CUDA_R_16BF, K,
+                                          x, CUDA_R_16BF, K, &zero, y, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("a prompt chunk's product: cuBLAS status " + std::to_string((int) e));
+}
+
+void Session::dense(const Mx8& m, const uint16_t* x, int rows, float* y) {
+    mx8_to_bf16(m.w, m.rows, (int) m.K, p_.wd, stream_);
+    gemm(p_.wd, (int) m.rows, (int) m.K, x, rows, y);
+}
+
+// `rows` rows of a prompt at pos0 through the layers at once (no logits); the session stands settled after them.
+void Session::chunk(const int32_t* tokens, int rows, int64_t pos0) {
+    const int E = g_.n_embd, k = g_.n_used, T = rows, C = kPromptRows;
+    const MambaShape& ms = g_.mamba;
+    const int64_t xbc = ms.xbc(), ctx = m_.context();
+    const size_t sf = (size_t) ms.heads * ms.head_dim * ms.state;
+    const int qd = g_.n_head * g_.head_dim, ff = g_.n_ff_exp, ffs = g_.n_ff_shared, NE = g_.n_expert;
+    void* const st = stream_;
+    const DraftGeometry& dg = g_.draft;
+    const bool drafts = m_.has_drafter();
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) throw std::runtime_error("the rows before the chunk failed");
+    int32_t* h = prompt_h_;
+    int32_t* bounds = h + 5 * C;
+    for (int r = 0; r < T; ++r) h[r] = tokens[r], h[C + r] = h[2 * C + r * 3] = h[2 * C + r * 3 + 1] = h[2 * C + r * 3 + 2] = (int32_t) (pos0 + r);
+    cudaMemcpyAsync(p_.tok, h, (size_t) T * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(p_.pos, h + C, (size_t) T * 4, cudaMemcpyHostToDevice, stream_);
+    if (drafts) cudaMemcpyAsync(p_.pos3, h + 2 * C, (size_t) T * 12, cudaMemcpyHostToDevice, stream_);
+    cublasSetStream((cublasHandle_t) blas_, stream_);
+    cublasSetWorkspace((cublasHandle_t) blas_, p_.blas_ws, kBlasWorkspace);
+
+    embed_rows(m_.embedding(), p_.tok, T, E, p_.x, st);
+    const float* upd = nullptr;
+    size_t tap = 0;
+    for (const LayerWeights& w : m_.layers()) {
+        const int li = (int) (&w - m_.layers().data());
+        residual_norm(p_.x, upd, nullptr, nullptr, 0, w.norm, g_.eps, T, E, p_.hn, nullptr, st);
+        if (drafts && tap < dg.targets.size() && dg.targets[tap] + 1 == li) {   // the stream after a target layer
+            rows_to_bf16(p_.x, E, nullptr, T, E, p_.hb, st);
+            dense(m_.drafter().fc[tap], p_.hb, T, tap ? p_.tmp : p_.acc);
+            if (tap) bk::add_scaled(p_.acc, p_.tmp, nullptr, (int64_t) T * E, st);
+            ++tap;
+        }
+        rows_to_bf16(p_.hn, E, nullptr, T, E, p_.hb, st);
+        upd = p_.upd;
+        const size_t l = (size_t) w.b.index;
+        const int ld = (int) w.in.rows;
+        if (w.b.kind == Kind::Mamba) {
+            float* hist = b_.gconv + l * (ms.conv - 1) * xbc;
+            dense(w.in, p_.hb, T, p_.prod);
+            mamba_conv_prep(p_.prod, ld, w.conv_w, w.conv_b, hist, w.a_log, w.dt_bias, T, ms, p_.conv, p_.in, p_.dtd, st);
+            mamba_scan(p_.conv, p_.dtd, w.d, b_.gs + l * sf, b_.gs + l * sf, T, ms, p_.y, st);
+            mamba_conv_commit(p_.in, 0, hist, 1, T, ms, st);
+            mamba_gate_norm(p_.y, p_.prod, ld, w.ssm_norm, g_.eps, T, ms, p_.gn, nullptr, st);
+            rows_to_bf16(p_.gn, ms.inner(), nullptr, T, ms.inner(), p_.hb, st);
+            dense(w.out, p_.hb, T, p_.upd);
+        } else if (w.b.kind == Kind::Attn) {
+            dense(w.in, p_.hb, T, p_.prod);
+            attn_split(p_.prod, ld, p_.pos, T, g_.n_head, g_.n_kv, g_.head_dim, ctx, p_.q, b_.kc[l], b_.vc[l], st);
+            for (int r0 = 0; r0 < T; r0 += kPromptAttnRows) {
+                const int n = std::min(kPromptAttnRows, T - r0);
+                bk::GqaWindowSeg seg;
+                seg.k_cache = b_.kc[l], seg.v_cache = b_.vc[l];
+                seg.pos0 = pos0 + r0, seg.T = n, seg.hi = pos0 + r0 + n;
+                seg.window = ctx, seg.cap = ctx;
+                seg.causal = true;
+                bk::gqa_window_attn_segs(p_.q + (size_t) r0 * qd, g_.n_head, g_.n_kv, g_.head_dim, &seg, 1, p_.attn_scr,
+                                         keys_of(pos0 + r0 + n - 1), nullptr, st, false, p_.hb + (size_t) r0 * qd);
+            }
+            dense(w.out, p_.hb, T, p_.upd);
+        } else {
+            bk::RouterArgs ra;
+            ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+            bk::router_bf16(p_.hn, w.router.w, w.router_bias, T, ra, p_.rlog, p_.ids, p_.rw, st);
+            // the shared expert
+            dense(w.in, p_.hb, T, p_.prod);
+            relu2_bf16(p_.prod, T, ffs, nullptr, nullptr, 0, p_.hb, st);
+            dense(w.out, p_.hb, T, p_.upd);
+            // the routed ones: the pairs sorted by expert, each expert's rows through its two matrices
+            bk::moe_sort(p_.ids, T, k, NE, p_.sort_scr, p_.bounds, p_.stok, p_.sdst, p_.sexp, st);
+            cudaMemcpyAsync(bounds, p_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) throw std::runtime_error("a prompt chunk's router failed");
+            const int pairs = bounds[NE];
+            if (pairs != T * k) throw std::runtime_error("a prompt chunk's router left pairs out");
+            rows_to_bf16(p_.hn, E, p_.stok, pairs, E, p_.xg, st);
+            float* up = p_.prod;
+            for (int e0 = 0; e0 < NE; e0 += kExpertBatch) {
+                const int n = std::min(kExpertBatch, NE - e0), b0 = bounds[e0], b1 = bounds[e0 + n];
+                if (b1 == b0) continue;
+                nvfp4_to_bf16(w.experts, e0, n, L_.up_off, ff, E, p_.wup, st);
+                nvfp4_to_bf16(w.experts, e0, n, L_.down_off, E, ff, p_.wdn, st);
+                for (int j = 0; j < n; ++j)
+                    if (const int at = bounds[e0 + j], cnt = bounds[e0 + j + 1] - at; cnt > 0)
+                        gemm(p_.wup + (size_t) j * ff * E, ff, E, p_.xg + (size_t) at * E, cnt, up + (size_t) at * ff);
+                relu2_bf16(up + (size_t) b0 * ff, b1 - b0, ff, p_.sexp + b0, w.experts, L_.bytes - 16, p_.hh + (size_t) b0 * ff, st);
+                for (int j = 0; j < n; ++j)
+                    if (const int at = bounds[e0 + j], cnt = bounds[e0 + j + 1] - at; cnt > 0)
+                        gemm(p_.wdn + (size_t) j * ff * E, E, ff, p_.hh + (size_t) at * ff, cnt, p_.e + (size_t) at * E);
+            }
+            pair_entries(p_.sdst, pairs, p_.at, st);
+            expert_add(p_.upd, p_.e, p_.at, p_.rw, T, k, E, st);
+        }
+    }
+    if (drafts) {   // the rows' context into the rings, as a window's
+        struct Keys {
+            Session& s;
+            spec::dflash2::LayerVecs layer(int l) const {
+                const DraftLayer& L = s.m_.drafter().layers[(size_t) l];
+                return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+            }
+            void kv(int l, const void* a, float* kk, float* v, int n) {
+                const DraftLayer& L = s.m_.drafter().layers[(size_t) l];
+                s.dense(L.k, (const uint16_t*) a, n, kk);
+                s.dense(L.v, (const uint16_t*) a, n, v);
+            }
+        } ops{*this};
+        residual_norm(p_.acc, nullptr, nullptr, nullptr, 0, m_.drafter().hidden_norm, dg.eps, T, E, p_.cn, nullptr, st);
+        rows_to_bf16(p_.cn, E, nullptr, T, E, p_.hb, st);
+        for (int r0 = 0; r0 < T; r0 += kPromptRingRows) {
+            const int n = std::min(kPromptRingRows, T - r0);
+            spec::dflash2::context_layers(ops, dg.layers, dshape_, p_.hb + (size_t) r0 * E, p_.ck, p_.cv, p_.pos3 + (size_t) r0 * 3, n,
+                                          db_.rk.data(), db_.rv.data(), pos0 + r0, db_.cells, stream_);
+        }
+    }
+    win_pos_ = pos0 + T;
+    win_rows_ = 0;
+    win_inplace_ = false;
+    if (pos0 == 0 || pos0 > ring_end_ || pos0 < ring_from_) ring_from_ = pos0;
+    ring_end_ = pos0 + T;
+}
+
 // One block after `anchor`, the token at `pos`: the drafts a window of the session's rows can verify.
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     pending_ = 0;
@@ -707,14 +942,26 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in
     if (!settle(r.pos, err)) return {model::Status::Error, "nemotronh: " + err};
+    // LoadRequest::diag_rows: up to kRows, windows of that many rows; more, chunks of that many whatever the prompt's length
+    const int asked = m_.prompt_rows();
     int t0 = 0;
     while (t0 < r.n_tokens) {
         if (r.stop && r.stop()) break;
-        const int n = std::min(kRows, r.n_tokens - t0);
+        const int left = r.n_tokens - t0;
+        const bool wide = (asked > kRows || (asked == 0 && left >= kPromptMin)) && chunks_ready();
+        const int n = std::min(left, wide ? (asked > kRows ? std::min(asked, kPromptRows) : kPromptRows) : asked > 0 ? std::min(asked, kRows) : kRows);
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "nemotronh: " + err};
-        if (!run(r.tokens + t0, n, r.pos + t0, 0, err)) return {model::Status::Error, "nemotronh: " + err};
+        if (wide) {
+            try {
+                chunk(r.tokens + t0, n, r.pos + t0);
+            } catch (const std::exception& x) {
+                return {model::Status::Error, std::string("nemotronh: ") + x.what()};
+            }
+        } else if (!run(r.tokens + t0, n, r.pos + t0, 0, err)) {
+            return {model::Status::Error, "nemotronh: " + err};
+        }
         t0 += n;
-        if (r.progress && (t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (wide || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
@@ -771,6 +1018,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool drafter) {
     };
     lay(g, context, b, count);
     if (drafter && g.draft.layers > 0) lay_draft(g, d, count);
+    PromptBufs p;
+    lay_prompt(g, context, drafter && g.draft.layers > 0, p, count);
     return total;
 }
 

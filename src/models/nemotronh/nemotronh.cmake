@@ -7,7 +7,7 @@ add_library(model_nemotronh STATIC src/models/nemotronh/adapter.cpp src/models/n
 target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_nemotronh PUBLIC model tokenizer engine_session nemotronh_kernels session_core kernels core
-  ${_gpu_runtime_target})
+  cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
   add_executable(nemotronh_kernels_parity src/models/nemotronh/kernels/kernels_parity.cpp)
@@ -20,3 +20,4 @@ if(BUILD_TESTING)
   target_link_libraries(nemotronh_forward_test PRIVATE model_nemotronh model_file ${_gpu_runtime_target})
   basalt_gpu_test(NAME nemotronh_forward COMMAND nemotronh_forward_test)
 endif()
+

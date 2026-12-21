@@ -80,6 +80,7 @@ public:
     bool has_drafter() const { return draft_ != nullptr; }
     const DraftWeights& drafter() const { return *draft_; }
     int window_rows() const { return window_rows_; }   ///< the rows a decode window may hold (1: no drafts)
+    int prompt_rows() const { return prompt_rows_; }   ///< LoadRequest::diag_rows (0: the session's own chunks)
 
 private:
     void* device_buf(uint64_t bytes);
@@ -97,6 +98,7 @@ private:
     const float* output_norm_ = nullptr;
     std::unique_ptr<DraftWeights> draft_;
     int window_rows_ = 1;
+    int prompt_rows_ = 0;
     uint64_t weight_bytes_ = 0, expert_bytes_ = 0;
     std::string diag_dump_;
     int device_ = 0, fd_ = -1;

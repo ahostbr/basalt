@@ -1,11 +1,13 @@
 // src/models/nemotronh/kernels/kernels_parity.cpp - the Nemotron-H kernels against a host reference on random rows: the
 // values within rounding, the q8_1 codes the bits of native_quantize_q8_1, and a window's rows the bits of the same rows
 // in two calls. Needs a GPU; exits 77 without one. An argument is the seed (random otherwise, printed).
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/nemotronh/kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +34,7 @@ struct Dev {
     explicit Dev(size_t count) : n(count) {
         if (cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) std::exit(1);
         cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T));
+        cudaDeviceSynchronize();   // cudaMemset does not wait, and a kernel on another stream may run before it
     }
     explicit Dev(const std::vector<T>& v) : Dev(v.size()) { cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice); }
     Dev(const Dev&) = delete;
@@ -267,6 +270,147 @@ void embed(cudaStream_t st) {
     check(ok, "embed_rows: the table's rows widened");
 }
 
+// fp32 to bf16, nearest even (finite values)
+uint16_t bf16(float v) {
+    uint32_t b;
+    std::memcpy(&b, &v, 4);
+    return (uint16_t) ((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+}
+float bf16_value(uint16_t h) {
+    const uint32_t b = (uint32_t) h << 16;
+    float v;
+    std::memcpy(&v, &b, 4);
+    return v;
+}
+
+void prompt_rows(cudaStream_t st) {
+    const int rows = 9, width = 2688, ld = width + 64, picked = 5;
+    const std::vector<float> x = rnd((size_t) rows * ld, 3.0f);
+    const std::vector<int32_t> ids = {7, 0, 7, 3, 8};
+    Dev<float> dx(x);
+    Dev<int32_t> dids(ids);
+    Dev<uint16_t> all((size_t) rows * width), some((size_t) picked * width);
+    nh::rows_to_bf16(dx.p, ld, nullptr, rows, width, all.p, st);
+    nh::rows_to_bf16(dx.p, ld, dids.p, picked, width, some.p, st);
+    const std::vector<uint16_t> ga = all.get(), gs = some.get();
+    bool ok_all = true, ok_some = true;
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < width; ++i) ok_all = ok_all && ga[(size_t) r * width + i] == bf16(x[(size_t) r * ld + i]);
+    for (int r = 0; r < picked; ++r)
+        for (int i = 0; i < width; ++i) ok_some = ok_some && gs[(size_t) r * width + i] == bf16(x[(size_t) ids[r] * ld + i]);
+    check(ok_all, "rows_to_bf16: each row rounded to nearest even");
+    check(ok_some, "rows_to_bf16: the picked rows");
+
+    // squared ReLU: plain, and with an expert's scales from its blob's tail
+    const int ff = 1856, n_exp = 3;
+    const size_t tail_off = 64;
+    const std::vector<float> u = rnd((size_t) picked * ff, 2.0f);
+    std::vector<float> blob_bytes((size_t) n_exp * (tail_off / 4 + 4));
+    for (int e = 0; e < n_exp; ++e) {
+        float* t = blob_bytes.data() + (size_t) e * (tail_off / 4 + 4) + tail_off / 4;
+        t[0] = 99.f, t[1] = 0.25f + 0.5f * (float) e, t[2] = 1.5f - 0.25f * (float) e, t[3] = 0.f;
+    }
+    Dev<float> dblob(blob_bytes);
+    std::vector<unsigned long long> blobs(n_exp);
+    for (int e = 0; e < n_exp; ++e) blobs[e] = (unsigned long long) (dblob.p + (size_t) e * (tail_off / 4 + 4));
+    Dev<unsigned long long> dblobs(blobs);
+    const std::vector<int32_t> exp = {2, 0, 1, 1, 2};
+    Dev<int32_t> dexp(exp);
+    Dev<float> du(u);
+    Dev<uint16_t> plain((size_t) picked * ff), scaled((size_t) picked * ff);
+    nh::relu2_bf16(du.p, picked, ff, nullptr, nullptr, 0, plain.p, st);
+    nh::relu2_bf16(du.p, picked, ff, dexp.p, dblobs.p, tail_off, scaled.p, st);
+    const std::vector<uint16_t> gp = plain.get(), gsc = scaled.get();
+    bool ok_p = true, ok_s = true;
+    for (int r = 0; r < picked; ++r)
+        for (int i = 0; i < ff; ++i) {
+            const float v = std::fmax(u[(size_t) r * ff + i], 0.0f);
+            const float* t = blob_bytes.data() + (size_t) exp[r] * (tail_off / 4 + 4) + tail_off / 4;
+            const float vs = v * t[1];
+            ok_p = ok_p && gp[(size_t) r * ff + i] == bf16(v * v);
+            ok_s = ok_s && gsc[(size_t) r * ff + i] == bf16(vs * vs * t[2]);
+        }
+    check(ok_p, "relu2_bf16: the squared ReLU rounded to bf16");
+    check(ok_s, "relu2_bf16: with each row's expert scales");
+
+    // the experts' rows back to their tokens
+    const int k = 6, tok_rows = 5, pairs = tok_rows * k, w2 = 2688;
+    std::vector<int32_t> dst(pairs);
+    for (int i = 0; i < pairs; ++i) dst[i] = i;
+    std::shuffle(dst.begin(), dst.end(), g_rng);
+    const std::vector<float> e = rnd((size_t) pairs * w2), rw = rnd(pairs), upd0 = rnd((size_t) tok_rows * w2);
+    Dev<int32_t> ddst(dst), dat(pairs);
+    Dev<float> de(e), drw(rw), dupd(upd0);
+    nh::pair_entries(ddst.p, pairs, dat.p, st);
+    nh::expert_add(dupd.p, de.p, dat.p, drw.p, tok_rows, k, w2, st);
+    const std::vector<int32_t> at = dat.get();
+    bool ok_at = true;
+    for (int i = 0; i < pairs; ++i) ok_at = ok_at && at[dst[i]] == i;
+    check(ok_at, "pair_entries: each pair's place among the sorted");
+    std::vector<float> want = upd0;
+    for (int r = 0; r < tok_rows; ++r)
+        for (int i = 0; i < w2; ++i) {
+            float a = want[(size_t) r * w2 + i];
+            for (int j = 0; j < k; ++j) a += rw[(size_t) r * k + j] * e[(size_t) at[(size_t) r * k + j] * w2 + i];
+            want[(size_t) r * w2 + i] = a;
+        }
+    check(rel(dupd.get(), want) < 1e-5f, "expert_add: the weighted sum of a row's experts, slots in order");
+}
+
+// Random blocks of a quantized type as bytes; MXFP8 and NVFP4 scales kept in the range a release has.
+std::vector<uint8_t> blocks_of(int type, int64_t n) {
+    std::vector<uint8_t> b(kernels::iq_row_bytes(type, n));
+    for (uint8_t& v : b) v = (uint8_t) g_rng();
+    const size_t blk = type == 46 ? 132 : 36;
+    for (size_t o = 0; o < b.size(); o += blk)
+        for (int s = 0; s < 4; ++s) b[o + s] = type == 46 ? (uint8_t) (112 + g_rng() % 16) : (uint8_t) g_rng();
+    if (type == 46)   // E4M3 has no infinity: 0x7F and 0xFF are NaN, which a release never holds
+        for (size_t o = 0; o < b.size(); o += blk)
+            for (size_t i = 4; i < blk; ++i)
+                if ((b[o + i] & 0x7F) == 0x7F) b[o + i] = 0x3A;
+    return b;
+}
+
+void widen(cudaStream_t st) {
+    {
+        const int rows = 6, K = 2688;
+        const std::vector<uint8_t> w = blocks_of(46, (int64_t) rows * K);
+        Dev<uint8_t> dw(w);
+        Dev<float> ref((size_t) rows * K);
+        Dev<uint16_t> out((size_t) rows * K);
+        kernels::iq_dequant_f32(46, dw.p, (int64_t) rows * K, ref.p, st);
+        nh::mx8_to_bf16(dw.p, rows, K, out.p, st);
+        const std::vector<float> want = ref.get();
+        const std::vector<uint16_t> got = out.get();
+        bool ok = true;
+        for (size_t i = 0; i < want.size(); ++i) ok = ok && bf16_value(got[i]) == want[i];
+        check(ok, "mx8_to_bf16: iq_dequant_f32's values, exactly");
+    }
+    for (const int cols : {2688, 1856}) {
+        const int rows = 8, n = 3;
+        const size_t off = 72, mat = kernels::iq_row_bytes(40, (int64_t) rows * cols), stride = off + mat;
+        std::vector<uint8_t> bytes(n * stride);
+        Dev<float> ref((size_t) n * rows * cols);
+        for (int j = 0; j < n; ++j) {
+            const std::vector<uint8_t> m = blocks_of(40, (int64_t) rows * cols);
+            std::memcpy(bytes.data() + (size_t) j * stride + off, m.data(), mat);
+        }
+        Dev<uint8_t> db(bytes);
+        std::vector<unsigned long long> blobs = {0ull};   // e0 = 1 skips this entry
+        for (int j = 0; j < n; ++j) blobs.push_back((unsigned long long) (db.p + (size_t) j * stride));
+        Dev<unsigned long long> dblobs(blobs);
+        for (int j = 0; j < n; ++j)
+            kernels::iq_dequant_f32(40, db.p + (size_t) j * stride + off, (int64_t) rows * cols, ref.p + (size_t) j * rows * cols, st);
+        Dev<uint16_t> out((size_t) n * rows * cols);
+        nh::nvfp4_to_bf16(dblobs.p, 1, n, off, rows, cols, out.p, st);
+        const std::vector<float> want = ref.get();
+        const std::vector<uint16_t> got = out.get();
+        bool ok = true;
+        for (size_t i = 0; i < want.size(); ++i) ok = ok && bf16_value(got[i]) == want[i];
+        check(ok, "nvfp4_to_bf16: iq_dequant_f32's values, exactly (" + std::to_string(cols) + " wide)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -291,6 +435,8 @@ int main(int argc, char** argv) {
         b.heads = 16, b.head_dim = 64, b.groups = 8, b.state = 128, b.conv = 4;
         mamba(b, "16x64 state 128", st);
         attention(st);
+        prompt_rows(st);
+        widen(st);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

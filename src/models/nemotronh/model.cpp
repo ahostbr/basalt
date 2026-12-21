@@ -162,6 +162,7 @@ model::Result NemotronhModel::plan(const model::LoadRequest& req, core::LoadPlan
     if (req.sessions > 1) return fail("the model runs one slot");
     cudaGetDevice(&device_);
     diag_dump_ = req.diag_dump;
+    prompt_rows_ = req.diag_rows;
     const Geometry& g = pack_.geo;
     desc_.arch = "nemotronh";
     desc_.n_layers = (int64_t) g.blocks.size();

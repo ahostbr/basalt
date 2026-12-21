@@ -3,9 +3,11 @@
 // bits do not depend on the rows beside it.
 #include "basalt/models/nemotronh/kernels.hpp"
 
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -260,7 +262,117 @@ __global__ void __launch_bounds__(kThreads) attn_split_kernel(const float* __res
     else v_cache[cell + (i - nq - nk)] = __float2half_rn(v);
 }
 
+__device__ __forceinline__ uint32_t bf16_bits(float v) { return (uint32_t) __bfloat16_as_ushort(__float2bfloat16(v)); }
+// MXFP8's UE8M0 block scale: 2^(u - 127), 0xFF as 0, 0 as 2^-127 (iq_dequant_f32's)
+__device__ __forceinline__ float ue8m0(uint32_t u) { return u == 255u ? 0.f : __uint_as_float(u ? u << 23 : 1u << 22); }
+// NVFP4 as iq_dequant_f32 reads it: half the UE4M3 sub-block scale (0 and 0x7F as 0, bit 7 ignored) and twice the E2M1
+// code's value (0 1 2 3 4 6 8 12, bit 3 the sign)
+__device__ __forceinline__ float nvfp4_half_scale(uint32_t x) {
+    const uint32_t v = x & 0x7F, e = v >> 3, m = v & 7;
+    const float r = e == 0 ? (float) m * (1.0f / 1024.0f) : __uint_as_float(((e + 119) << 23) | (m << 20));
+    return v == 0x7F ? 0.0f : r;
+}
+__device__ __forceinline__ float e2m1_twice(uint32_t c) {
+    const int m = (int) (c & 7u), mag = m < 2 ? m : (2 + (m & 1)) << ((m >> 1) - 1);
+    return (float) (c & 8u ? -mag : mag);
+}
+
+__global__ void __launch_bounds__(kThreads) rows_to_bf16_kernel(const float* __restrict__ x, int64_t ld,
+                                                                 const int32_t* __restrict__ ids, int width,
+                                                                 uint16_t* __restrict__ out) {
+    const int r = blockIdx.y, c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= width) return;
+    const int64_t src = ids ? ids[r] : r;
+    out[(size_t) r * width + c] = (uint16_t) bf16_bits(x[(size_t) src * ld + c]);
+}
+
+// A thread per 32 values (a block scale's).
+__global__ void __launch_bounds__(kThreads) mx8_to_bf16_kernel(const uint8_t* __restrict__ w, int64_t groups, int K,
+                                                                uint16_t* __restrict__ out) {
+    const int per = K / 32;
+    for (int64_t g = (int64_t) blockIdx.x * kThreads + threadIdx.x; g < groups; g += (int64_t) gridDim.x * kThreads) {
+        const int64_t r = g / per;
+        const int q = (int) (g % per);
+        const uint8_t* blk = w + ((size_t) r * (K / 128) + (size_t) (q / 4)) * 132;
+        const uint32_t s1 = bf16_bits(ue8m0(blk[q & 3])), s = s1 | s1 << 16;   // a power of two: the products are exact
+        const uint32_t* codes = (const uint32_t*) (blk + 4 + (q & 3) * 32);
+        uint32_t* o = (uint32_t*) (out + (size_t) r * K + (size_t) q * 32);
+        uint32_t c[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) c[i] = codes[i];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t lo = bk::e4m3x2_bf16x2_via_f16(c[i]), hi = bk::e4m3x2_bf16x2_via_f16(c[i] >> 16);
+            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(o[2 * i]) : "r"(lo), "r"(s));
+            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(o[2 * i + 1]) : "r"(hi), "r"(s));
+        }
+    }
+}
+
+// A thread per 16 values (a block scale's): value j of them in the low nibble of byte j, value j + 8 in its high nibble.
+__global__ void __launch_bounds__(kThreads) nvfp4_to_bf16_kernel(const unsigned long long* __restrict__ blobs, int e0, size_t off,
+                                                                  int rows, int cols, int64_t subs, uint16_t* __restrict__ out) {
+    const int per_row = cols / 16;
+    const int64_t per = (int64_t) rows * per_row;
+    for (int64_t t = (int64_t) blockIdx.x * kThreads + threadIdx.x; t < subs; t += (int64_t) gridDim.x * kThreads) {
+        const int j = (int) (t / per);
+        const int64_t rem = t % per;
+        const int r = (int) (rem / per_row), sb = (int) (rem % per_row), s = sb & 3;
+        const uint8_t* blk = (const uint8_t*) blobs[e0 + j] + off + ((size_t) r * (cols / 64) + (size_t) (sb / 4)) * 36;
+        const float sc = nvfp4_half_scale(blk[s]);
+        const uint32_t* q = (const uint32_t*) (blk + 4 + 8 * s);
+        const uint64_t b = (uint64_t) q[0] | (uint64_t) q[1] << 32;
+        uint32_t* o = (uint32_t*) (out + (size_t) t * 16);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {   // values 2 p and 2 p + 1
+            const int sh = p < 4 ? 16 * p : 16 * (p - 4) + 4;
+            const uint32_t c0 = (uint32_t) (b >> sh) & 15u, c1 = (uint32_t) (b >> (sh + 8)) & 15u;
+            o[p] = bf16_bits(e2m1_twice(c0) * sc) | bf16_bits(e2m1_twice(c1) * sc) << 16;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) relu2_bf16_kernel(const float* __restrict__ u, int width,
+                                                               const int32_t* __restrict__ exp,
+                                                               const unsigned long long* __restrict__ blobs, size_t tail_off,
+                                                               uint16_t* __restrict__ out) {
+    const int r = blockIdx.y, c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= width) return;
+    float su = 1.0f, sd = 1.0f;
+    if (exp) {
+        const float* t = (const float*) ((const uint8_t*) blobs[exp[r]] + tail_off);
+        su = t[1], sd = t[2];
+    }
+    const float v = fmaxf(u[(size_t) r * width + c], 0.0f) * su;
+    out[(size_t) r * width + c] = (uint16_t) bf16_bits(v * v * sd);
+}
+
+__global__ void pair_entries_kernel(const int32_t* __restrict__ dst, int64_t n, int32_t* __restrict__ at) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        at[dst[i]] = (int32_t) i;
+}
+
+__global__ void __launch_bounds__(kThreads) expert_add_kernel(float* __restrict__ upd, const float* __restrict__ e,
+                                                               const int32_t* __restrict__ at, const float* __restrict__ rw,
+                                                               int k, int width) {
+    const int r = blockIdx.y, c = blockIdx.x * kThreads + threadIdx.x;
+    if (c >= width) return;
+    float wj[kMaxSlots], ev[kMaxSlots];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) {
+        wj[j] = j < k ? rw[(size_t) r * k + j] : 0.f;
+        ev[j] = j < k ? e[(size_t) at[(size_t) r * k + j] * width + c] : 0.f;
+    }
+    float a = upd[(size_t) r * width + c];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j)
+        if (j < k) a += wj[j] * ev[j];
+    upd[(size_t) r * width + c] = a;
+}
+
 unsigned blocks(int64_t n) { return (unsigned) ((n + kThreads - 1) / kThreads); }
+
+constexpr int64_t kGridRows = 32768;   // rows a launch takes on its grid's second axis
 
 }  // namespace
 
@@ -333,6 +445,60 @@ void mamba_gate_norm(const float* y, const float* gate, int64_t ld, const float*
     bk::launch_pdl(mamba_gate_norm_kernel, dim3((unsigned) s.groups, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y,
                    gate, ld, w, eps, s.inner(), s.inner() / s.groups, out, (Q81*) out_q);
     check("mamba_gate_norm");
+}
+
+void rows_to_bf16(const float* x, int64_t ld, const int32_t* ids, int64_t rows, int width, uint16_t* out, void* stream) {
+    for (int64_t r0 = 0; r0 < rows; r0 += kGridRows) {
+        const int64_t n = std::min(kGridRows, rows - r0);
+        rows_to_bf16_kernel<<<dim3(blocks(width), (unsigned) n), kThreads, 0, (cudaStream_t) stream>>>(
+            ids ? x : x + (size_t) r0 * ld, ld, ids ? ids + r0 : nullptr, width, out + (size_t) r0 * width);
+    }
+    check("rows_to_bf16");
+}
+
+void mx8_to_bf16(const uint8_t* w, int64_t rows, int K, uint16_t* out, void* stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % 128) throw std::runtime_error("nemotronh mx8_to_bf16: whole 128-value blocks");
+    const int64_t groups = rows * (K / 32);
+    mx8_to_bf16_kernel<<<std::min(blocks(groups), 1u << 20), kThreads, 0, (cudaStream_t) stream>>>(w, groups, K, out);
+    check("mx8_to_bf16");
+}
+
+void nvfp4_to_bf16(const unsigned long long* blobs, int e0, int n, size_t off, int rows, int cols, uint16_t* out, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    if (cols <= 0 || cols % 64 || off % 4) throw std::runtime_error("nemotronh nvfp4_to_bf16: whole 64-value blocks, 4-byte aligned");
+    const int64_t subs = (int64_t) n * rows * (cols / 16);
+    nvfp4_to_bf16_kernel<<<std::min(blocks(subs), 1u << 20), kThreads, 0, (cudaStream_t) stream>>>(blobs, e0, off, rows, cols, subs,
+                                                                                                 out);
+    check("nvfp4_to_bf16");
+}
+
+void relu2_bf16(const float* u, int64_t rows, int width, const int32_t* exp, const unsigned long long* blobs, size_t tail_off,
+                uint16_t* out, void* stream) {
+    if (exp && tail_off % 4) throw std::runtime_error("nemotronh relu2_bf16: a 4-byte aligned tail");
+    for (int64_t r0 = 0; r0 < rows; r0 += kGridRows) {
+        const int64_t n = std::min(kGridRows, rows - r0);
+        relu2_bf16_kernel<<<dim3(blocks(width), (unsigned) n), kThreads, 0, (cudaStream_t) stream>>>(
+            u + (size_t) r0 * width, width, exp ? exp + r0 : nullptr, blobs, tail_off, out + (size_t) r0 * width);
+    }
+    check("relu2_bf16");
+}
+
+void pair_entries(const int32_t* dst, int64_t n, int32_t* at, void* stream) {
+    if (n <= 0) return;
+    pair_entries_kernel<<<std::min(blocks(n), 1024u), kThreads, 0, (cudaStream_t) stream>>>(dst, n, at);
+    check("pair_entries");
+}
+
+void expert_add(float* upd, const float* e, const int32_t* at, const float* rw, int rows, int k, int width, void* stream) {
+    if (rows <= 0) return;
+    if (k < 1 || k > kMaxSlots) throw std::runtime_error("nemotronh expert_add: 1 to 16 slots a row");
+    for (int64_t r0 = 0; r0 < rows; r0 += kGridRows) {
+        const int64_t n = std::min<int64_t>(kGridRows, rows - r0);
+        expert_add_kernel<<<dim3(blocks(width), (unsigned) n), kThreads, 0, (cudaStream_t) stream>>>(
+            upd + (size_t) r0 * width, e, at + (size_t) r0 * k, rw + (size_t) r0 * k, k, width);
+    }
+    check("expert_add");
 }
 
 void attn_split(const float* qkv, int64_t ld, const int32_t* pos, int rows, int n_head, int n_kv, int hd, int64_t cap,
